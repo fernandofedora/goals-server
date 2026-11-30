@@ -103,23 +103,25 @@ router.get('/', async (req, res) => {
 // @route   PUT api/scheduled-payments/:id
 // @desc    Update a scheduled payment
 // @access  Private
+// Fields a client may change. Only the keys actually present in the body are
+// written, so a partial body like `{ status }` (pause/resume from web and
+// mobile) leaves everything else as it is.
+const UPDATABLE_FIELDS = [
+  'name',
+  'type',
+  'amount',
+  'period',
+  'CategoryId',
+  'description',
+  'startDate',
+  'endDate',
+  'occurrences',
+  'specificDay',
+  'status',
+];
+
 router.put('/:id', async (req, res) => {
-  const {
-    name,
-    type,
-    amount,
-    period,
-    CardId,
-    AccountId,
-    paymentMethod,
-    CategoryId,
-    description,
-    startDate,
-    endDate,
-    occurrences,
-    specificDay,
-    status,
-  } = req.body;
+  const { CardId, AccountId, paymentMethod, startDate } = req.body;
 
   try {
     let scheduledPayment = await ScheduledPayment.findByPk(req.params.id);
@@ -157,23 +159,19 @@ router.put('/:id', async (req, res) => {
       nextDueDate = startDate > todayStr ? startDate : todayStr;
     }
 
-    await scheduledPayment.update({
-      name,
-      type,
-      amount,
-      period,
-      CardId: paymentMethod === 'card' ? CardId : null,
-      AccountId: paymentMethod === 'account' ? AccountId : null,
-      paymentMethod,
-      CategoryId,
-      description,
-      startDate,
-      endDate,
-      occurrences,
-      specificDay,
-      status,
-      nextDueDate,
-    });
+    const changes = { nextDueDate };
+    for (const field of UPDATABLE_FIELDS) {
+      if (req.body[field] !== undefined) changes[field] = req.body[field];
+    }
+    // The payment method decides which link is kept, so CardId/AccountId are
+    // only rewritten when the method itself is sent.
+    if (paymentMethod !== undefined) {
+      changes.paymentMethod = paymentMethod;
+      changes.CardId = paymentMethod === 'card' ? CardId : null;
+      changes.AccountId = paymentMethod === 'account' ? AccountId : null;
+    }
+
+    await scheduledPayment.update(changes);
 
     res.json(scheduledPayment);
   } catch (err) {
