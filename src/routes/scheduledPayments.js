@@ -12,6 +12,15 @@ import {
 const router = express.Router();
 router.use(authMiddleware);
 
+const END_BEFORE_START_MSG =
+  'La fecha de fin no puede ser anterior a la fecha de inicio';
+
+// '' or null means "no end date". DATEONLY values are 'YYYY-MM-DD' strings,
+// so they compare correctly as strings.
+const normalizeEndDate = (value) => (value ? value : null);
+const endsBeforeStart = (startDate, endDate) =>
+  Boolean(startDate && endDate && String(endDate) < String(startDate));
+
 // @route   POST api/scheduled-payments
 // @desc    Create a scheduled payment
 // @access  Private
@@ -41,10 +50,14 @@ router.post('/', async (req, res) => {
       !period ||
       !CategoryId ||
       !startDate ||
-      !paymentMethod ||
-      !endDate
+      !paymentMethod
     ) {
       return res.status(400).json({ msg: 'Please enter all required fields' });
+    }
+    if (endsBeforeStart(startDate, endDate)) {
+      return res
+        .status(400)
+        .json({ msg: END_BEFORE_START_MSG, message: END_BEFORE_START_MSG });
     }
     if (paymentMethod === 'card' && !CardId) {
       return res
@@ -71,7 +84,7 @@ router.post('/', async (req, res) => {
       CategoryId,
       description,
       startDate,
-      endDate,
+      endDate: normalizeEndDate(endDate),
       occurrences,
       specificDay,
       nextDueDate: startDate,
@@ -103,23 +116,25 @@ router.get('/', async (req, res) => {
 // @route   PUT api/scheduled-payments/:id
 // @desc    Update a scheduled payment
 // @access  Private
+// Fields a client may change. Only the keys actually present in the body are
+// written, so a partial body like `{ status }` (pause/resume from web and
+// mobile) leaves everything else as it is.
+const UPDATABLE_FIELDS = [
+  'name',
+  'type',
+  'amount',
+  'period',
+  'CategoryId',
+  'description',
+  'startDate',
+  'endDate',
+  'occurrences',
+  'specificDay',
+  'status',
+];
+
 router.put('/:id', async (req, res) => {
-  const {
-    name,
-    type,
-    amount,
-    period,
-    CardId,
-    AccountId,
-    paymentMethod,
-    CategoryId,
-    description,
-    startDate,
-    endDate,
-    occurrences,
-    specificDay,
-    status,
-  } = req.body;
+  const { CardId, AccountId, paymentMethod, startDate } = req.body;
 
   try {
     let scheduledPayment = await ScheduledPayment.findByPk(req.params.id);
@@ -157,23 +172,35 @@ router.put('/:id', async (req, res) => {
       nextDueDate = startDate > todayStr ? startDate : todayStr;
     }
 
-    await scheduledPayment.update({
-      name,
-      type,
-      amount,
-      period,
-      CardId: paymentMethod === 'card' ? CardId : null,
-      AccountId: paymentMethod === 'account' ? AccountId : null,
-      paymentMethod,
-      CategoryId,
-      description,
-      startDate,
-      endDate,
-      occurrences,
-      specificDay,
-      status,
-      nextDueDate,
-    });
+    const changes = { nextDueDate };
+    for (const field of UPDATABLE_FIELDS) {
+      if (req.body[field] !== undefined) changes[field] = req.body[field];
+    }
+    if (changes.endDate !== undefined) {
+      changes.endDate = normalizeEndDate(changes.endDate);
+    }
+    // Check against the dates the payment will end up with, so changing only
+    // one of them can't leave the end before the start.
+    const finalStart = changes.startDate ?? scheduledPayment.startDate;
+    const finalEnd =
+      changes.endDate !== undefined ? changes.endDate : scheduledPayment.endDate;
+    if (
+      (changes.startDate !== undefined || changes.endDate !== undefined) &&
+      endsBeforeStart(finalStart, finalEnd)
+    ) {
+      return res
+        .status(400)
+        .json({ msg: END_BEFORE_START_MSG, message: END_BEFORE_START_MSG });
+    }
+    // The payment method decides which link is kept, so CardId/AccountId are
+    // only rewritten when the method itself is sent.
+    if (paymentMethod !== undefined) {
+      changes.paymentMethod = paymentMethod;
+      changes.CardId = paymentMethod === 'card' ? CardId : null;
+      changes.AccountId = paymentMethod === 'account' ? AccountId : null;
+    }
+
+    await scheduledPayment.update(changes);
 
     res.json(scheduledPayment);
   } catch (err) {

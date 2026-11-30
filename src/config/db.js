@@ -139,6 +139,14 @@ export const connectDB = async () => {
         allowNull: true,
       });
     }
+    // endDate became optional (no end date = runs until paused). sync() does
+    // not alter existing tables, so older databases still have NOT NULL.
+    if (descSched.endDate && descSched.endDate.allowNull === false) {
+      await sequelize.query(
+        'ALTER TABLE `ScheduledPayments` MODIFY COLUMN `endDate` DATE NULL',
+      );
+      console.log('Migration: ScheduledPayments.endDate is now nullable');
+    }
 
     // Add monthlyBudget to Categories if not present
     const descCats = await qi.describeTable('Categories').catch(() => ({}));

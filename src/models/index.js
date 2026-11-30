@@ -307,7 +307,8 @@ export const ScheduledPayment = sequelize.define('ScheduledPayment', {
   },
   description: { type: DataTypes.STRING },
   startDate: { type: DataTypes.DATEONLY, allowNull: false },
-  endDate: { type: DataTypes.DATEONLY, allowNull: false },
+  // NULL = no end date: the payment runs until it is paused or given one.
+  endDate: { type: DataTypes.DATEONLY, allowNull: true },
   occurrences: { type: DataTypes.INTEGER },
   specificDay: { type: DataTypes.INTEGER },
   status: { type: DataTypes.ENUM('active', 'paused'), defaultValue: 'active' },
