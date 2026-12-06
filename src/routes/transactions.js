@@ -5,6 +5,7 @@ import { withChildIds } from '../utils/categoryTree.js';
 import { checkBudgetThresholds } from '../services/budgetAlerts.js';
 import { applyRules, categoryFits } from '../utils/categoryRules.js';
 import { sequelize } from '../config/db.js';
+import { categoryError, paymentLinkError } from '../utils/paymentLink.js';
 import {
   Transaction,
   Category,
@@ -339,6 +340,12 @@ router.post('/bulk-delete', async (req, res) => {
   res.json({ deleted: await deleteWithSplits(req.userId, ids) });
 });
 
+// POST and PUT send the whole transaction: the method, the card/account it
+// uses and the category must all be valid and the user's own.
+const paymentOrCategoryError = async (userId, body) =>
+  (await paymentLinkError(userId, body)) ??
+  (await categoryError(userId, body.categoryId));
+
 // Fire and forget: SMTP latency must not hold up the response, and the check
 // never throws.
 const alertIfExpense = (userId, tx, tagIds = []) => {
@@ -358,6 +365,8 @@ router.post('/', async (req, res) => {
     cardId,
     accountId,
   } = req.body;
+  const invalid = await paymentOrCategoryError(req.userId, req.body);
+  if (invalid) return res.status(400).json(invalid);
   const { tags, error: badTags } = await resolveTags(req.userId, req.body.tagIds);
   if (badTags) return tagError(res);
   // Without a category, the user's rules may pick one.
@@ -419,6 +428,8 @@ router.put('/:id', async (req, res) => {
       });
     }
   }
+  const invalid = await paymentOrCategoryError(req.userId, req.body);
+  if (invalid) return res.status(400).json(invalid);
   const { tags, error: badTags } = await resolveTags(req.userId, req.body.tagIds);
   if (badTags) return tagError(res);
   await item.update({

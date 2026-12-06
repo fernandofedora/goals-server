@@ -8,6 +8,7 @@ import {
   Account,
   Transaction,
 } from '../models/index.js';
+import { paymentLinkError } from '../utils/paymentLink.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -21,30 +22,15 @@ const normalizeEndDate = (value) => (value ? value : null);
 const endsBeforeStart = (startDate, endDate) =>
   Boolean(startDate && endDate && String(endDate) < String(startDate));
 
-const PAYMENT_METHODS = ['cash', 'card', 'account'];
-
-// A payment must say how it is paid: one of PAYMENT_METHODS, and for card or
-// account, a card/account that belongs to this user (an id from another user
-// would put the payments in their balance). Returns an error message or null.
+// Only the id the method uses is stored (see POST/PUT), so only that one is
+// checked. Returns an error message or null.
 async function paymentMethodError(userId, { paymentMethod, CardId, AccountId }) {
-  if (!PAYMENT_METHODS.includes(paymentMethod)) {
-    return 'Please select a payment method';
-  }
-  if (paymentMethod === 'card') {
-    if (!CardId) return 'Credit card is required when payment method is card';
-    const card = await Card.findOne({ where: { id: CardId, UserId: userId } });
-    if (!card) return 'Credit card not found';
-  }
-  if (paymentMethod === 'account') {
-    if (!AccountId) {
-      return 'Bank account is required when payment method is account';
-    }
-    const account = await Account.findOne({
-      where: { id: AccountId, UserId: userId },
-    });
-    if (!account) return 'Bank account not found';
-  }
-  return null;
+  const error = await paymentLinkError(userId, {
+    paymentMethod,
+    cardId: paymentMethod === 'card' ? CardId : null,
+    accountId: paymentMethod === 'account' ? AccountId : null,
+  });
+  return error?.message ?? null;
 }
 
 // @route   POST api/scheduled-payments
