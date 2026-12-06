@@ -21,6 +21,32 @@ const normalizeEndDate = (value) => (value ? value : null);
 const endsBeforeStart = (startDate, endDate) =>
   Boolean(startDate && endDate && String(endDate) < String(startDate));
 
+const PAYMENT_METHODS = ['cash', 'card', 'account'];
+
+// A payment must say how it is paid: one of PAYMENT_METHODS, and for card or
+// account, a card/account that belongs to this user (an id from another user
+// would put the payments in their balance). Returns an error message or null.
+async function paymentMethodError(userId, { paymentMethod, CardId, AccountId }) {
+  if (!PAYMENT_METHODS.includes(paymentMethod)) {
+    return 'Please select a payment method';
+  }
+  if (paymentMethod === 'card') {
+    if (!CardId) return 'Credit card is required when payment method is card';
+    const card = await Card.findOne({ where: { id: CardId, UserId: userId } });
+    if (!card) return 'Credit card not found';
+  }
+  if (paymentMethod === 'account') {
+    if (!AccountId) {
+      return 'Bank account is required when payment method is account';
+    }
+    const account = await Account.findOne({
+      where: { id: AccountId, UserId: userId },
+    });
+    if (!account) return 'Bank account not found';
+  }
+  return null;
+}
+
 // @route   POST api/scheduled-payments
 // @desc    Create a scheduled payment
 // @access  Private
@@ -59,18 +85,8 @@ router.post('/', async (req, res) => {
         .status(400)
         .json({ msg: END_BEFORE_START_MSG, message: END_BEFORE_START_MSG });
     }
-    if (paymentMethod === 'card' && !CardId) {
-      return res
-        .status(400)
-        .json({ msg: 'Credit card is required when payment method is card' });
-    }
-    if (paymentMethod === 'account' && !AccountId) {
-      return res
-        .status(400)
-        .json({
-          msg: 'Bank account is required when payment method is account',
-        });
-    }
+    const methodError = await paymentMethodError(req.userId, req.body);
+    if (methodError) return res.status(400).json({ msg: methodError });
 
     const newScheduledPayment = await ScheduledPayment.create({
       UserId: req.userId,
@@ -142,22 +158,17 @@ router.put('/:id', async (req, res) => {
     if (!scheduledPayment)
       return res.status(404).json({ msg: 'Scheduled payment not found' });
 
-    if (paymentMethod === 'card' && !CardId) {
-      return res
-        .status(400)
-        .json({ msg: 'Credit card is required when payment method is card' });
-    }
-    if (paymentMethod === 'account' && !AccountId) {
-      return res
-        .status(400)
-        .json({
-          msg: 'Bank account is required when payment method is account',
-        });
-    }
-
     // Make sure user owns scheduled payment
     if (scheduledPayment.UserId !== req.userId) {
       return res.status(401).json({ msg: 'Not authorized' });
+    }
+
+    // Checked only when the method is sent: a partial body like `{ status }`
+    // keeps the current method. Sending it empty or null is rejected, so an
+    // edit can't leave the payment without a method.
+    if (paymentMethod !== undefined) {
+      const methodError = await paymentMethodError(req.userId, req.body);
+      if (methodError) return res.status(400).json({ msg: methodError });
     }
 
     // Re-anchor nextDueDate ONLY when the user actually changes startDate, and
