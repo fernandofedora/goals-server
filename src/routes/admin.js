@@ -5,7 +5,7 @@ import { sequelize } from '../config/db.js';
 import { authMiddleware, superAdminMiddleware } from '../middleware/auth.js';
 import {
   User, Category, Transaction, Card, Budget,
-  SavingsPlan, SavingsContribution, Account, ScheduledPayment,
+  SavingsPlan, SavingsContribution, Debt, DebtPayment, Account, ScheduledPayment,
   InvestmentHolding, InvestmentPurchase
 } from '../models/index.js';
 
@@ -227,6 +227,14 @@ router.delete('/users/:id', async (req, res) => {
         await SavingsContribution.destroy({ where: { planId: plan.id }, transaction: t });
       }
       await SavingsPlan.destroy({ where: { UserId: userId }, transaction: t });
+
+      // Debt payments → Debts
+      const debts = await Debt.findAll({ where: { UserId: userId }, attributes: ['id'], transaction: t });
+      if (debts.length) {
+        await DebtPayment.destroy({ where: { debtId: debts.map((d) => d.id) }, transaction: t });
+      }
+      await DebtPayment.destroy({ where: { UserId: userId }, transaction: t });
+      await Debt.destroy({ where: { UserId: userId }, transaction: t });
 
       // Transactions (before categories & accounts)
       await Transaction.unscoped().destroy({ where: { UserId: userId }, transaction: t });

@@ -162,6 +162,46 @@ export const SavingsContribution = sequelize.define('SavingsContribution', {
   note: { type: DataTypes.STRING, allowNull: true },
 });
 
+// Money lent (owed_to_me) or borrowed (i_owe). Kept apart from transactions,
+// accounts and net worth: payments only count toward the debt's own progress.
+export const Debt = sequelize.define('Debt', {
+  id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+  publicId: {
+    type: DataTypes.UUID,
+    defaultValue: DataTypes.UUIDV4,
+    allowNull: false,
+    unique: true,
+  },
+  name: { type: DataTypes.STRING, allowNull: false },
+  direction: {
+    type: DataTypes.ENUM('owed_to_me', 'i_owe'),
+    allowNull: false,
+  },
+  counterpartyName: { type: DataTypes.STRING, allowNull: true },
+  principalAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
+  // Already repaid before the debt was recorded; counts toward progress.
+  initialPaid: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: false,
+    defaultValue: 0,
+  },
+  startDate: { type: DataTypes.DATEONLY, allowNull: false },
+  dueDate: { type: DataTypes.DATEONLY, allowNull: true, defaultValue: null },
+  status: {
+    type: DataTypes.ENUM('active', 'archived'),
+    allowNull: false,
+    defaultValue: 'active',
+  },
+  note: { type: DataTypes.STRING(500), allowNull: true },
+});
+
+export const DebtPayment = sequelize.define('DebtPayment', {
+  id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+  amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
+  date: { type: DataTypes.DATEONLY, allowNull: false },
+  note: { type: DataTypes.STRING, allowNull: true },
+});
+
 // One row per alert sent, so each threshold is emailed once per category and month.
 export const BudgetAlertLog = sequelize.define(
   'BudgetAlertLog',
@@ -494,6 +534,13 @@ SavingsPlan.hasMany(SavingsContribution, { foreignKey: 'planId' });
 SavingsContribution.belongsTo(SavingsPlan, { foreignKey: 'planId' });
 User.hasMany(SavingsContribution);
 SavingsContribution.belongsTo(User);
+
+User.hasMany(Debt);
+Debt.belongsTo(User);
+Debt.hasMany(DebtPayment, { foreignKey: 'debtId', onDelete: 'CASCADE' });
+DebtPayment.belongsTo(Debt, { foreignKey: 'debtId' });
+User.hasMany(DebtPayment);
+DebtPayment.belongsTo(User);
 
 User.hasMany(Account);
 Account.belongsTo(User);
