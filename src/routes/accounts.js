@@ -2,6 +2,7 @@ import express from 'express';
 import { authMiddleware } from '../middleware/auth.js';
 import { col, fn } from 'sequelize';
 import { Account, Transaction } from '../models/index.js';
+import { inUseError, isInUse, linkUsage } from '../utils/linkUsage.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -117,12 +118,25 @@ router.patch('/:id/visibility', async (req, res) => {
   res.json(item);
 });
 
-// DELETE an account
+// What still points at the account, so the client can offer hiding instead.
+router.get('/:id/usage', async (req, res) => {
+  const item = await Account.findOne({
+    where: { id: req.params.id, UserId: req.userId },
+  });
+  if (!item) return res.status(404).json({ message: 'Not found' });
+  res.json(await linkUsage('AccountId', item.id));
+});
+
+// DELETE an account (only when nothing points at it)
 router.delete('/:id', async (req, res) => {
   const item = await Account.findOne({
     where: { id: req.params.id, UserId: req.userId },
   });
   if (!item) return res.status(404).json({ message: 'Not found' });
+  const usage = await linkUsage('AccountId', item.id);
+  if (isInUse(usage)) {
+    return res.status(409).json(inUseError('ACCOUNT_IN_USE', 'account', usage));
+  }
   await item.destroy();
   res.status(204).send();
 });
