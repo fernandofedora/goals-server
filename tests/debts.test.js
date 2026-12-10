@@ -1,9 +1,9 @@
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app.js';
-import { Debt, DebtPayment, User } from '../src/models/index.js';
+import { Category, Debt, DebtPayment, Transaction, User } from '../src/models/index.js';
 import { debtProgress } from '../src/utils/debtProgress.js';
-import { createUser } from './helpers.js';
+import { createCategory, createUser } from './helpers.js';
 
 describe('debtProgress', () => {
   const debt = {
@@ -14,7 +14,7 @@ describe('debtProgress', () => {
   };
 
   it('adds the amount repaid before recording the debt', () => {
-    expect(debtProgress(debt, 400, '2026-02-01')).toMatchObject({
+    expect(debtProgress(debt, { manual: 400 }, '2026-02-01')).toMatchObject({
       paid: 500,
       remaining: 500,
       progressPercent: 50,
@@ -24,7 +24,7 @@ describe('debtProgress', () => {
   });
 
   it('is paid off when nothing remains, with or without a due date', () => {
-    expect(debtProgress(debt, 900, '2026-02-01')).toMatchObject({
+    expect(debtProgress(debt, { manual: 900 }, '2026-02-01')).toMatchObject({
       remaining: 0,
       paidOff: true,
       status: 'completed',
@@ -32,10 +32,22 @@ describe('debtProgress', () => {
     });
   });
 
+  it('adds linked transactions and reports what was paid beyond the debt', () => {
+    expect(debtProgress(debt, { manual: 400, auto: 600 }, '2026-02-01')).toMatchObject({
+      paid: 1100,
+      remaining: 0,
+      overpaid: 100,
+      totalManual: 400,
+      totalAuto: 600,
+      progressPercent: 100,
+      paidOff: true,
+    });
+  });
+
   it('reports the status against the due date', () => {
     // 100 days, day 50: 500 expected, 100 paid.
     const dated = { ...debt, dueDate: '2026-04-11' };
-    expect(debtProgress(dated, 0, '2026-02-20').status).toBe('behind');
+    expect(debtProgress(dated, {}, '2026-02-20').status).toBe('behind');
   });
 });
 
@@ -220,5 +232,171 @@ describe('/api/debts', () => {
     expect(res.status).toBe(200);
     expect(await User.findByPk(user.id)).toBeNull();
     expect(await Debt.count({ where: { UserId: user.id } })).toBe(0);
+  });
+});
+
+describe('/api/debts with a linked category', () => {
+  let user;
+  let auth;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-01T12:00:00Z'));
+    ({ user, auth } = await createUser());
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const create = (body = {}, headers = auth) =>
+    request(app)
+      .post('/api/debts')
+      .set(headers)
+      .send({
+        name: 'Préstamo del banco',
+        direction: 'i_owe',
+        principalAmount: 1000,
+        startDate: '2026-02-01',
+        ...body,
+      });
+
+  const tx = (category, amount, date, extra = {}) =>
+    Transaction.create({
+      type: category.type,
+      description: `Pago ${date}`,
+      amount,
+      date,
+      paymentMethod: 'cash',
+      CategoryId: category.id,
+      UserId: user.id,
+      ...extra,
+    });
+
+  const summary = (publicId) =>
+    request(app).get(`/api/debts/${publicId}/summary`).set(auth);
+
+  it('counts expenses of the category and its subcategories from the start date', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const bank = await createCategory(user, 'Banco', 'expense', { parentId: loans.id });
+    const { body: debt } = await create({ linkedCategoryId: loans.id });
+    expect(debt.linkedCategory).toMatchObject({ id: loans.id, name: 'Préstamos' });
+
+    await tx(loans, 100, '2026-02-10');
+    await tx(bank, 50, '2026-02-15');
+    await tx(loans, 999, '2026-01-31'); // before the debt started
+    const salary = await createCategory(user, 'Sueldo', 'income');
+    await tx(salary, 500, '2026-02-10'); // another category
+
+    const { body } = await summary(debt.publicId);
+    expect(body).toMatchObject({ totalAuto: 150, totalManual: 0, paid: 150, remaining: 850 });
+    expect(body.autoTransactions.map((t) => [Number(t.amount), t.date, t.source])).toEqual([
+      [50, '2026-02-15', 'auto'],
+      [100, '2026-02-10', 'auto'],
+    ]);
+
+    const list = await request(app).get('/api/debts').set(auth);
+    expect(list.body[0].progress).toMatchObject({ totalAuto: 150, remaining: 850 });
+  });
+
+  it('counts income for a debt owed to the user', async () => {
+    const back = await createCategory(user, 'Devoluciones', 'income');
+    const { body: debt } = await create({
+      direction: 'owed_to_me',
+      name: 'Préstamo a María',
+      linkedCategoryId: back.id,
+    });
+    await tx(back, 300, '2026-02-20');
+    expect((await summary(debt.publicId)).body.totalAuto).toBe(300);
+  });
+
+  it('rejects a category of another user or of the wrong type', async () => {
+    const other = await createUser();
+    const foreign = await createCategory(other.user, 'Ajena', 'expense');
+    expect((await create({ linkedCategoryId: foreign.id })).status).toBe(403);
+
+    const income = await createCategory(user, 'Ingresos', 'income');
+    const res = await create({ linkedCategoryId: income.id });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('El tipo de la categoría no coincide con la deuda');
+    expect((await create({ linkedCategoryId: 'x' })).status).toBe(400);
+  });
+
+  it('does not let two active debts count the same transactions', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const car = await createCategory(user, 'Carro', 'expense', { parentId: loans.id });
+    const { body: first } = await create({ linkedCategoryId: loans.id });
+
+    expect((await create({ linkedCategoryId: loans.id })).status).toBe(409);
+    // A subcategory of the linked one would be counted twice as well.
+    expect((await create({ linkedCategoryId: car.id })).status).toBe(409);
+
+    // Archived debts do not count, so the category is free again...
+    await request(app)
+      .put(`/api/debts/${first.publicId}`)
+      .set(auth)
+      .send({ name: first.name, principalAmount: 1000, status: 'archived' });
+    const { body: second } = await create({ linkedCategoryId: car.id });
+    expect(second.linkedCategoryId).toBe(car.id);
+
+    // ...until the first one is reactivated.
+    const back = await request(app)
+      .put(`/api/debts/${first.publicId}`)
+      .set(auth)
+      .send({ name: first.name, principalAmount: 1000, status: 'active' });
+    expect(back.status).toBe(409);
+  });
+
+  it('keeps the link on updates that do not send it, and drops it with null', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const { body: debt } = await create({ linkedCategoryId: loans.id });
+    const put = (body) =>
+      request(app)
+        .put(`/api/debts/${debt.publicId}`)
+        .set(auth)
+        .send({ name: debt.name, principalAmount: 1000, ...body });
+
+    expect((await put({})).body.linkedCategoryId).toBe(loans.id);
+    // Switching direction would leave an expense category on an income debt.
+    expect((await put({ direction: 'owed_to_me' })).status).toBe(400);
+    const cleared = await put({ linkedCategoryId: null });
+    expect(cleared.body.linkedCategoryId).toBeNull();
+    expect(cleared.body.linkedCategory).toBeNull();
+  });
+
+  it('caps manual payments by what the transactions already paid', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const { body: debt } = await create({ linkedCategoryId: loans.id });
+    await tx(loans, 700, '2026-02-10');
+    const pay = (amount) =>
+      request(app)
+        .post(`/api/debts/${debt.publicId}/payments`)
+        .set(auth)
+        .send({ amount, date: '2026-02-20' });
+    expect((await pay(300.01)).status).toBe(400);
+    const { body: payment } = await pay(300);
+    expect(payment.id).toBeDefined();
+
+    const edit = await request(app)
+      .put(`/api/debts/payments/${payment.id}`)
+      .set(auth)
+      .send({ amount: 301, date: '2026-02-20' });
+    expect(edit.status).toBe(400);
+  });
+
+  it('reports transactions beyond the debt as overpaid', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const { body: debt } = await create({ linkedCategoryId: loans.id });
+    await tx(loans, 1200, '2026-02-10');
+    const { body } = await summary(debt.publicId);
+    expect(body).toMatchObject({ paid: 1200, remaining: 0, overpaid: 200, paidOff: true, progressPercent: 100 });
+  });
+
+  it('keeps the debt when its category is deleted', async () => {
+    const loans = await createCategory(user, 'Préstamos', 'expense');
+    const { body: debt } = await create({ linkedCategoryId: loans.id });
+    const res = await request(app).delete(`/api/categories/${loans.id}`).set(auth);
+    expect(res.status).toBe(200);
+    expect(await Category.findByPk(loans.id)).toBeNull();
+    const { body } = await request(app).get(`/api/debts/${debt.publicId}`).set(auth);
+    expect(body.linkedCategoryId).toBeNull();
+    expect(body.progress.totalAuto).toBe(0);
   });
 });

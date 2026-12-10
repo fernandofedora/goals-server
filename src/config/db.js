@@ -190,6 +190,20 @@ export const connectDB = async () => {
       });
       console.log('Migration: added SavingsPlans.initialAmount column');
     }
+    // Debts.linkedCategoryId (#120). The table already exists where phase 1
+    // was deployed; a fresh database gets the column from sync().
+    const descDebts = await qi.describeTable('Debts').catch(() => null);
+    if (descDebts && !descDebts.linkedCategoryId) {
+      await qi.addColumn('Debts', 'linkedCategoryId', {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        defaultValue: null,
+        references: { model: 'Categories', key: 'id' },
+        onUpdate: 'CASCADE',
+        onDelete: 'SET NULL',
+      });
+      console.log('Migration: added Debts.linkedCategoryId column');
+    }
     // Add isExcludedFromTotals to Accounts (cuentas "no integrar" / aisladas)
     const descAccts = await qi.describeTable('Accounts').catch(() => ({}));
     if (!descAccts.isExcludedFromTotals) {

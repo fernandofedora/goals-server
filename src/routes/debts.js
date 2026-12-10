@@ -1,8 +1,16 @@
 import express from 'express';
+import { Op } from 'sequelize';
 import { authMiddleware } from '../middleware/auth.js';
-import { Debt, DebtPayment } from '../models/index.js';
+import { Category, Debt, DebtPayment } from '../models/index.js';
 import { isIsoDate } from '../utils/savingsProgress.js';
-import { debtProgress, paymentTotals } from '../utils/debtProgress.js';
+import { withChildIds } from '../utils/categoryTree.js';
+import {
+  autoTotal,
+  autoTransactions,
+  debtProgress,
+  paymentTotals,
+  paymentTypeOf,
+} from '../utils/debtProgress.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -20,6 +28,19 @@ const NOT_FOUND = { message: 'Deuda no encontrada' };
 const PAYMENT_NOT_FOUND = { message: 'Abono no encontrado' };
 const OVERPAID = { message: 'El abono supera el saldo pendiente' };
 const BELOW_PAID = { message: 'El monto no puede ser menor que lo ya pagado' };
+const CATEGORY_FORBIDDEN = { message: 'Categoría no permitida' };
+const CATEGORY_TYPE = {
+  message: 'El tipo de la categoría no coincide con la deuda',
+};
+const CATEGORY_TAKEN = {
+  message: 'Esa categoría ya está vinculada a otra deuda activa',
+};
+
+const withLinkedCategory = {
+  include: [
+    { model: Category, as: 'linkedCategory', attributes: ['id', 'name', 'type'] },
+  ],
+};
 
 /** A money value rounded to cents, or null when it is not a valid amount. */
 function parseMoney(value, { allowZero = false } = {}) {
@@ -78,11 +99,30 @@ function parseDebt(body, current = null) {
   }
   if (dueDate && dueDate < startDate) return null;
 
+  let linkedCategoryId = current?.linkedCategoryId ?? null;
+  if (body.linkedCategoryId !== undefined) {
+    if (body.linkedCategoryId === null || body.linkedCategoryId === '') {
+      linkedCategoryId = null;
+    } else {
+      const id = Number(body.linkedCategoryId);
+      if (!Number.isInteger(id) || id <= 0) return null;
+      linkedCategoryId = id;
+    }
+  }
+
   const counterparty = parseText(body.counterpartyName, 255);
   const note = parseText(body.note, 500);
   if (counterparty.error || note.error) return null;
 
-  const fields = { name, direction, principalAmount, initialPaid, startDate, dueDate };
+  const fields = {
+    name,
+    direction,
+    principalAmount,
+    initialPaid,
+    startDate,
+    dueDate,
+    linkedCategoryId,
+  };
   if (counterparty.value !== undefined) fields.counterpartyName = counterparty.value;
   if (note.value !== undefined) fields.note = note.value;
 
@@ -93,11 +133,39 @@ function parseDebt(body, current = null) {
   return fields;
 }
 
-function serializeDebt(debt, paymentsTotal) {
+/**
+ * Checks the linked category of a debt about to be saved: it must be the
+ * user's, of the type that pays the debt off, and not counted by another
+ * active debt. A parent and its subcategory overlap, so either one blocks the
+ * other. Returns [status, body] on failure, null when it is fine.
+ */
+async function checkLinkedCategory(fields, userId, { exceptDebtId, status }) {
+  if (!fields.linkedCategoryId) return null;
+  const category = await Category.findOne({
+    where: { id: fields.linkedCategoryId, UserId: userId },
+  });
+  if (!category) return [403, CATEGORY_FORBIDDEN];
+  if (category.type !== paymentTypeOf(fields.direction))
+    return [400, CATEGORY_TYPE];
+  if (status !== 'active') return null;
+
+  const overlapping = new Set(await withChildIds(userId, category.id));
+  if (category.parentId) overlapping.add(category.parentId);
+  const where = {
+    UserId: userId,
+    status: 'active',
+    linkedCategoryId: [...overlapping],
+  };
+  if (exceptDebtId) where.id = { [Op.ne]: exceptDebtId };
+  if (await Debt.count({ where })) return [409, CATEGORY_TAKEN];
+  return null;
+}
+
+function serializeDebt(debt, totals) {
   const plain = debt.toJSON();
   delete plain.id;
   delete plain.UserId;
-  return { ...plain, progress: debtProgress(plain, paymentsTotal) };
+  return { ...plain, progress: debtProgress(plain, totals) };
 }
 
 function serializePayment(payment) {
@@ -106,10 +174,13 @@ function serializePayment(payment) {
 }
 
 const findOwnDebt = (req) =>
-  Debt.findOne({ where: { publicId: req.params.publicId, UserId: req.userId } });
+  Debt.findOne({
+    where: { publicId: req.params.publicId, UserId: req.userId },
+    ...withLinkedCategory,
+  });
 
-/** Payments recorded on a debt, optionally leaving one out (when editing it). */
-async function paidByPayments(debtId, exceptPaymentId = null) {
+/** Manual payments recorded on a debt, optionally leaving one out (when editing it). */
+async function manualTotal(debtId, exceptPaymentId = null) {
   const totals = await paymentTotals([debtId]);
   let total = totals.get(debtId) || 0;
   if (exceptPaymentId) {
@@ -119,8 +190,15 @@ async function paidByPayments(debtId, exceptPaymentId = null) {
   return total;
 }
 
-const remainingOf = (debt, paymentsTotal) =>
-  Number(debt.principalAmount) - Number(debt.initialPaid || 0) - paymentsTotal;
+async function totalsOf(debt) {
+  return { manual: await manualTotal(debt.id), auto: await autoTotal(debt) };
+}
+
+const remainingOf = (debt, manual, auto) =>
+  Number(debt.principalAmount) -
+  Number(debt.initialPaid || 0) -
+  manual -
+  auto;
 
 // Listar deudas del usuario (opcional ?direction=owed_to_me|i_owe)
 router.get('/', async (req, res) => {
@@ -130,24 +208,38 @@ router.get('/', async (req, res) => {
       return res.status(400).json(INVALID);
     where.direction = req.query.direction;
   }
-  const debts = await Debt.findAll({ where, order: [['updatedAt', 'DESC']] });
-  const totals = await paymentTotals(debts.map((d) => d.id));
-  res.json(debts.map((d) => serializeDebt(d, totals.get(d.id) || 0)));
+  const debts = await Debt.findAll({
+    where,
+    ...withLinkedCategory,
+    order: [['updatedAt', 'DESC']],
+  });
+  const manual = await paymentTotals(debts.map((d) => d.id));
+  const auto = await Promise.all(debts.map((d) => autoTotal(d)));
+  res.json(
+    debts.map((d, i) =>
+      serializeDebt(d, { manual: manual.get(d.id) || 0, auto: auto[i] }),
+    ),
+  );
 });
 
 // Crear deuda
 router.post('/', async (req, res) => {
   const fields = parseDebt(req.body);
   if (!fields) return res.status(400).json(INVALID);
-  const debt = await Debt.create({ ...fields, UserId: req.userId });
-  res.status(201).json(serializeDebt(debt, 0));
+  const problem = await checkLinkedCategory(fields, req.userId, {
+    status: fields.status ?? 'active',
+  });
+  if (problem) return res.status(problem[0]).json(problem[1]);
+  const created = await Debt.create({ ...fields, UserId: req.userId });
+  const debt = await Debt.findByPk(created.id, withLinkedCategory);
+  res.status(201).json(serializeDebt(debt, await totalsOf(debt)));
 });
 
 // Detalle de deuda
 router.get('/:publicId', async (req, res) => {
   const debt = await findOwnDebt(req);
   if (!debt) return res.status(404).json(NOT_FOUND);
-  res.json(serializeDebt(debt, await paidByPayments(debt.id)));
+  res.json(serializeDebt(debt, await totalsOf(debt)));
 });
 
 // Actualizar deuda
@@ -156,11 +248,19 @@ router.put('/:publicId', async (req, res) => {
   if (!debt) return res.status(404).json(NOT_FOUND);
   const fields = parseDebt(req.body, debt);
   if (!fields) return res.status(400).json(INVALID);
-  const payments = await paidByPayments(debt.id);
-  if (fields.principalAmount + EPS < fields.initialPaid + payments)
+  const problem = await checkLinkedCategory(fields, req.userId, {
+    exceptDebtId: debt.id,
+    status: fields.status ?? debt.status,
+  });
+  if (problem) return res.status(problem[0]).json(problem[1]);
+  // Linked transactions cannot be refused, so only what the user typed in
+  // (amount already paid + manual payments) bounds the amount.
+  const manual = await manualTotal(debt.id);
+  if (fields.principalAmount + EPS < fields.initialPaid + manual)
     return res.status(400).json(BELOW_PAID);
   await debt.update(fields);
-  res.json(serializeDebt(debt, payments));
+  await debt.reload(withLinkedCategory);
+  res.json(serializeDebt(debt, { manual, auto: await autoTotal(debt) }));
 });
 
 // Eliminar deuda (sus abonos se borran en cascada)
@@ -172,7 +272,7 @@ router.delete('/:publicId', async (req, res) => {
   res.json({ success: true });
 });
 
-// Resumen: progreso + historial de abonos
+// Resumen: progreso + abonos manuales + transacciones de la categoría vinculada
 router.get('/:publicId/summary', async (req, res) => {
   const debt = await findOwnDebt(req);
   if (!debt) return res.status(404).json(NOT_FOUND);
@@ -180,11 +280,20 @@ router.get('/:publicId/summary', async (req, res) => {
     where: { debtId: debt.id },
     order: [['date', 'DESC'], ['id', 'DESC']],
   });
-  const total = payments.reduce((s, p) => s + Number(p.amount), 0);
+  const autos = await autoTransactions(debt);
+  const manual = payments.reduce((s, p) => s + Number(p.amount), 0);
+  const auto = autos.reduce((s, t) => s + Number(t.amount), 0);
   res.json({
-    ...serializeDebt(debt, total).progress,
+    ...serializeDebt(debt, { manual, auto }).progress,
     initialPaid: debt.initialPaid,
     payments: payments.map(serializePayment),
+    autoTransactions: autos.map((t) => ({
+      id: t.id,
+      amount: t.amount,
+      date: t.date,
+      description: t.description,
+      source: 'auto',
+    })),
   });
 });
 
@@ -202,7 +311,8 @@ router.post('/:publicId/payments', async (req, res) => {
   if (!debt) return res.status(404).json(NOT_FOUND);
   const fields = parsePayment(req.body);
   if (!fields) return res.status(400).json(INVALID);
-  if (fields.amount > remainingOf(debt, await paidByPayments(debt.id)) + EPS)
+  const { manual, auto } = await totalsOf(debt);
+  if (fields.amount > remainingOf(debt, manual, auto) + EPS)
     return res.status(400).json(OVERPAID);
   const payment = await DebtPayment.create({
     ...fields,
@@ -224,8 +334,9 @@ router.put('/payments/:id', async (req, res) => {
   if (!payment) return res.status(404).json(PAYMENT_NOT_FOUND);
   const fields = parsePayment(req.body);
   if (!fields) return res.status(400).json(INVALID);
-  const others = await paidByPayments(payment.debtId, payment.id);
-  if (fields.amount > remainingOf(payment.Debt, others) + EPS)
+  const others = await manualTotal(payment.debtId, payment.id);
+  const auto = await autoTotal(payment.Debt);
+  if (fields.amount > remainingOf(payment.Debt, others, auto) + EPS)
     return res.status(400).json(OVERPAID);
   await payment.update(fields);
   res.json(serializePayment(payment));
