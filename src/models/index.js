@@ -193,6 +193,9 @@ export const Debt = sequelize.define('Debt', {
     defaultValue: 'active',
   },
   note: { type: DataTypes.STRING(500), allowNull: true },
+  // Transactions in this category (and its subcategories) from startDate on
+  // count as payments: expense for i_owe, income for owed_to_me.
+  linkedCategoryId: { type: DataTypes.INTEGER, allowNull: true },
 });
 
 export const DebtPayment = sequelize.define('DebtPayment', {
@@ -537,6 +540,10 @@ SavingsContribution.belongsTo(User);
 
 User.hasMany(Debt);
 Debt.belongsTo(User);
+Debt.belongsTo(Category, {
+  as: 'linkedCategory',
+  foreignKey: 'linkedCategoryId',
+});
 Debt.hasMany(DebtPayment, { foreignKey: 'debtId', onDelete: 'CASCADE' });
 DebtPayment.belongsTo(Debt, { foreignKey: 'debtId' });
 User.hasMany(DebtPayment);
