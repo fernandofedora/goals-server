@@ -1,5 +1,6 @@
 import { DataTypes } from 'sequelize';
 import { sequelize } from '../config/db.js';
+import { uniqueUserCode } from '../utils/userCode.js';
 
 export const User = sequelize.define('User', {
   id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
@@ -66,6 +67,15 @@ export const User = sequelize.define('User', {
   twoFactorRecoveryCodes: { type: DataTypes.TEXT, allowNull: true },
   // Last accepted time step, so a code can't be used twice.
   twoFactorLastStep: { type: DataTypes.INTEGER, allowNull: true },
+  // Short shareable code (XXXX-XXXX, utils/userCode.js) others use to send
+  // this user a debt. Unique index uniq_user_code comes from a guard in
+  // config/db.js, which also backfills existing users.
+  userCode: { type: DataTypes.STRING(9), allowNull: true },
+});
+
+User.addHook('beforeCreate', async (user, options) => {
+  if (!user.userCode)
+    user.userCode = await uniqueUserCode(User, { transaction: options.transaction });
 });
 
 export const Category = sequelize.define('Category', {
@@ -565,6 +575,33 @@ Debt.hasMany(DebtPayment, { foreignKey: 'debtId', onDelete: 'CASCADE' });
 DebtPayment.belongsTo(Debt, { foreignKey: 'debtId' });
 User.hasMany(DebtPayment);
 DebtPayment.belongsTo(User);
+
+// In-app notifications (utils/notify.js), newest first per user.
+export const Notification = sequelize.define(
+  'Notification',
+  {
+    id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+    type: { type: DataTypes.STRING(40), allowNull: false },
+    data: { type: DataTypes.JSON, allowNull: false, defaultValue: {} },
+    readAt: { type: DataTypes.DATE, allowNull: true },
+  },
+  { indexes: [{ name: 'idx_notifications_user_read', fields: ['UserId', 'readAt'] }] },
+);
+User.hasMany(Notification);
+Notification.belongsTo(User);
+
+// blockerId doesn't want to receive anything from blockedId (debt sharing).
+export const UserBlock = sequelize.define(
+  'UserBlock',
+  {
+    id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+    blockerId: { type: DataTypes.INTEGER, allowNull: false },
+    blockedId: { type: DataTypes.INTEGER, allowNull: false },
+  },
+  { indexes: [{ name: 'uniq_user_block', unique: true, fields: ['blockerId', 'blockedId'] }] },
+);
+UserBlock.belongsTo(User, { as: 'blocked', foreignKey: 'blockedId' });
+UserBlock.belongsTo(User, { as: 'blocker', foreignKey: 'blockerId' });
 
 User.hasMany(Account);
 Account.belongsTo(User);

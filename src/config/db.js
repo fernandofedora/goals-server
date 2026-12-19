@@ -52,6 +52,24 @@ async function ensureRequestIdColumn(qi, table, indexName) {
   }
 }
 
+/** Gives every user without a userCode one (#119). Returns how many. */
+export async function backfillUserCodes() {
+  const { generateUserCode } = await import('../utils/userCode.js');
+  const [missing] = await sequelize.query('SELECT id FROM Users WHERE userCode IS NULL');
+  if (!missing.length) return 0;
+  const [rows] = await sequelize.query('SELECT userCode FROM Users WHERE userCode IS NOT NULL');
+  const taken = new Set(rows.map((r) => r.userCode));
+  for (const { id } of missing) {
+    let code = generateUserCode();
+    while (taken.has(code)) code = generateUserCode();
+    taken.add(code);
+    await sequelize.query('UPDATE Users SET userCode = ? WHERE id = ? AND userCode IS NULL', {
+      replacements: [code, id],
+    });
+  }
+  return missing.length;
+}
+
 export const connectDB = async () => {
   try {
     await sequelize.authenticate();
@@ -242,6 +260,27 @@ export const connectDB = async () => {
         onDelete: 'SET NULL',
       });
       console.log('Migration: added Debts.linkedCategoryId column');
+    }
+    // Users.userCode (#119): add, backfill everyone without one, then index.
+    const descUsers = await qi.describeTable('Users').catch(() => null);
+    if (descUsers && !descUsers.userCode) {
+      await qi.addColumn('Users', 'userCode', {
+        type: DataTypes.STRING(9),
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added Users.userCode column');
+    }
+    if (descUsers) {
+      const filled = await backfillUserCodes();
+      if (filled) console.log(`Migration: gave ${filled} user(s) a userCode`);
+      const userIndexes = await qi.showIndex('Users');
+      if (!userIndexes.some((i) => i.name === 'uniq_user_code')) {
+        await sequelize.query(
+          'ALTER TABLE `Users` ADD UNIQUE INDEX `uniq_user_code` (`userCode`)',
+        );
+        console.log('Migration: added unique index uniq_user_code');
+      }
     }
     // ScheduledPayments.pauseReason / pausedAt (#77).
     const descScheduled = await qi

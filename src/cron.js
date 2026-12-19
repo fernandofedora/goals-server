@@ -5,6 +5,7 @@ import { getRates } from './services/fx.js';
 import { recordNetWorthSnapshots } from './services/netWorth.js';
 import { sendMonthlySummaries } from './services/monthlySummary.js';
 import { recordPortfolioSnapshots } from './services/portfolioHistory.js';
+import { cleanupNotifications } from './utils/notify.js';
 
 // Kept here for existing imports (index.js, tests); the logic lives in the service.
 export {
@@ -70,3 +71,13 @@ export const runMonthlySummaries = async () => {
 };
 
 cron.schedule('0 8 * * *', runMonthlySummaries);
+
+// Read notifications older than 90 days (utils/notify.js).
+cron.schedule('15 3 * * *', async () => {
+  try {
+    const removed = await cleanupNotifications();
+    if (removed) console.log(`Old notifications removed: ${removed}`);
+  } catch (err) {
+    console.error('Notification cleanup failed:', err.message);
+  }
+});

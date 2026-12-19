@@ -6,7 +6,7 @@ import { authMiddleware, superAdminMiddleware } from '../middleware/auth.js';
 import {
   User, Category, Transaction, Card, Budget,
   SavingsPlan, SavingsContribution, Debt, DebtPayment, Account, ScheduledPayment,
-  InvestmentHolding, InvestmentPurchase
+  InvestmentHolding, InvestmentPurchase, Notification, UserBlock
 } from '../models/index.js';
 
 const router = express.Router();
@@ -260,6 +260,13 @@ router.delete('/users/:id', async (req, res) => {
 
       // Accounts
       await Account.destroy({ where: { UserId: userId }, transaction: t });
+
+      // Notifications and blocks, both ways
+      await Notification.destroy({ where: { UserId: userId }, transaction: t });
+      await UserBlock.destroy({
+        where: { [Op.or]: [{ blockerId: userId }, { blockedId: userId }] },
+        transaction: t,
+      });
 
       // Finally, the user
       await user.destroy({ transaction: t });
