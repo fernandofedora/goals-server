@@ -122,6 +122,9 @@ export const Transaction = sequelize.define('Transaction', {
   // hidden container and its parts carry the categories and amounts.
   isSplitContainer: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   splitOfId: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null },
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
+  requestId: { type: DataTypes.UUID, allowNull: true },
 }, {
   // Every query sees the parts, never the container, so totals count a split
   // purchase once. Code that needs the container calls Transaction.unscoped().
@@ -160,6 +163,9 @@ export const SavingsContribution = sequelize.define('SavingsContribution', {
   amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   date: { type: DataTypes.DATEONLY, allowNull: false },
   note: { type: DataTypes.STRING, allowNull: true },
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
+  requestId: { type: DataTypes.UUID, allowNull: true },
 });
 
 // Money lent (owed_to_me) or borrowed (i_owe). Kept apart from transactions,
@@ -203,10 +209,8 @@ export const DebtPayment = sequelize.define('DebtPayment', {
   amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   date: { type: DataTypes.DATEONLY, allowNull: false },
   note: { type: DataTypes.STRING, allowNull: true },
-  // Client-generated UUID: a retry after a lost response gets back the payment
-  // it already made instead of recording it twice. Its unique index
-  // (uniq_debt_payment_request) comes from a guard in config/db.js; declared
-  // here, sync() would build it on old tables before the column exists.
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
   requestId: { type: DataTypes.UUID, allowNull: true },
 });
 

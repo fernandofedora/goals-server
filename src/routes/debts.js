@@ -1,9 +1,10 @@
 import express from 'express';
-import { Op, UniqueConstraintError } from 'sequelize';
+import { Op } from 'sequelize';
 import { authMiddleware } from '../middleware/auth.js';
 import { Category, Debt, DebtPayment } from '../models/index.js';
 import { isIsoDate } from '../utils/savingsProgress.js';
 import { withChildIds } from '../utils/categoryTree.js';
+import { isDuplicateKey, parseRequestKey } from '../utils/idempotency.js';
 import {
   autoTotal,
   autoTransactions,
@@ -41,20 +42,6 @@ const withLinkedCategory = {
     { model: Category, as: 'linkedCategory', attributes: ['id', 'name', 'type'] },
   ],
 };
-
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-/**
- * Optional client-generated UUID that makes a create safe to retry: when the
- * response is lost (slow network, proxy timeout) the client sends the same
- * key again and gets back what the first request created.
- */
-function parseRequestKey(value) {
-  if (value === undefined || value === null) return { value: null };
-  if (typeof value !== 'string' || !UUID_RE.test(value)) return { error: true };
-  return { value: value.toLowerCase() };
-}
 
 /** A money value rounded to cents, or null when it is not a valid amount. */
 function parseMoney(value, { allowZero = false } = {}) {
@@ -269,7 +256,7 @@ router.post('/', async (req, res) => {
     });
   } catch (err) {
     // Two attempts with the same key raced; the other one won.
-    if (key.value && err instanceof UniqueConstraintError)
+    if (isDuplicateKey(err, key.value))
       return replayDebt(key.value, req, res);
     throw err;
   }
@@ -383,7 +370,7 @@ router.post('/:publicId/payments', async (req, res) => {
       UserId: req.userId,
     });
   } catch (err) {
-    if (key.value && err instanceof UniqueConstraintError)
+    if (isDuplicateKey(err, key.value))
       return replayPayment(key.value, debt, req, res);
     throw err;
   }

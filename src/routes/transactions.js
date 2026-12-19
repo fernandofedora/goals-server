@@ -6,6 +6,7 @@ import { checkBudgetThresholds } from '../services/budgetAlerts.js';
 import { applyRules, categoryFits } from '../utils/categoryRules.js';
 import { sequelize } from '../config/db.js';
 import { categoryError, paymentLinkError } from '../utils/paymentLink.js';
+import { isDuplicateKey, parseRequestKey } from '../utils/idempotency.js';
 import {
   Transaction,
   Category,
@@ -354,6 +355,34 @@ const alertIfExpense = (userId, tx, tagIds = []) => {
   }
 };
 
+const withRelations = {
+  attributes: { exclude: ['UserId'] },
+  include: [
+    { model: Category, attributes: { exclude: ['UserId'] } },
+    { model: Card, attributes: { exclude: ['UserId'] } },
+    { model: Account, attributes: { exclude: ['UserId'] } },
+    TAG_INCLUDE,
+  ],
+};
+
+/**
+ * A retried create returns the transaction the first attempt saved, checked
+ * before anything else so rules, tags and budget alerts don't run twice.
+ * Unscoped: the transaction may have been split since.
+ */
+async function replayTransaction(requestId, req, res) {
+  const found = await Transaction.unscoped().findOne({
+    where: { requestId },
+    attributes: ['id', 'UserId'],
+  });
+  if (!found) return false;
+  if (found.UserId !== req.userId)
+    res.status(400).json({ message: 'Datos inválidos' });
+  else
+    res.json(await Transaction.unscoped().findByPk(found.id, withRelations));
+  return true;
+}
+
 router.post('/', async (req, res) => {
   const {
     type,
@@ -365,6 +394,10 @@ router.post('/', async (req, res) => {
     cardId,
     accountId,
   } = req.body;
+  const key = parseRequestKey(req.body.requestId);
+  if (key.error) return res.status(400).json({ message: 'Datos inválidos' });
+  if (key.value && (await replayTransaction(key.value, req, res)))
+    return undefined;
   const invalid = await paymentOrCategoryError(req.userId, req.body);
   if (invalid) return res.status(400).json(invalid);
   const { tags, error: badTags } = await resolveTags(req.userId, req.body.tagIds);
@@ -373,29 +406,29 @@ router.post('/', async (req, res) => {
   const ruledCategoryId = categoryId
     ? null
     : await applyRules(req.userId, { description, amount, type });
-  const item = await Transaction.create({
-    type,
-    description,
-    amount,
-    date,
-    paymentMethod,
-    UserId: req.userId,
-    CategoryId: categoryId || ruledCategoryId,
-    CardId: cardId || null,
-    AccountId: accountId || null,
-  });
+  let item;
+  try {
+    item = await Transaction.create({
+      type,
+      description,
+      amount,
+      date,
+      paymentMethod,
+      UserId: req.userId,
+      CategoryId: categoryId || ruledCategoryId,
+      CardId: cardId || null,
+      AccountId: accountId || null,
+      requestId: key.value,
+    });
+  } catch (err) {
+    // Two attempts with the same key raced; the other one won.
+    if (isDuplicateKey(err, key.value))
+      return replayTransaction(key.value, req, res);
+    throw err;
+  }
   if (tags?.length) await item.setTags(tags);
   alertIfExpense(req.userId, item, (tags ?? []).map((tag) => tag.id));
-  const full = await Transaction.findByPk(item.id, {
-    attributes: { exclude: ['UserId'] },
-    include: [
-      { model: Category, attributes: { exclude: ['UserId'] } },
-      { model: Card, attributes: { exclude: ['UserId'] } },
-      { model: Account, attributes: { exclude: ['UserId'] } },
-      TAG_INCLUDE,
-    ],
-  });
-  res.json(full);
+  res.json(await Transaction.findByPk(item.id, withRelations));
 });
 
 router.put('/:id', async (req, res) => {

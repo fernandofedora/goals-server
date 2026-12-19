@@ -8,6 +8,7 @@ import {
 } from '../utils/savingsProgress.js';
 import { Op } from 'sequelize';
 import { sequelize } from '../config/db.js';
+import { isDuplicateKey, parseRequestKey } from '../utils/idempotency.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -153,8 +154,28 @@ router.delete('/plans/:id', async (req, res) => {
 });
 
 // Crear contribución manual
+const plainContribution = (contr) => {
+  const plain = contr.toJSON();
+  delete plain.UserId;
+  return plain;
+};
+
+/** A retried create returns the contribution the first attempt saved. */
+async function replayContribution(requestId, req, res) {
+  const contr = await SavingsContribution.findOne({ where: { requestId } });
+  if (!contr) return false;
+  if (contr.UserId !== req.userId)
+    res.status(400).json({ message: 'Datos inválidos' });
+  else res.json(plainContribution(contr));
+  return true;
+}
+
 router.post('/contributions', async (req, res) => {
   const { planId, amount, date, note } = req.body;
+  const key = parseRequestKey(req.body.requestId);
+  if (key.error) return res.status(400).json({ message: 'Datos inválidos' });
+  if (key.value && (await replayContribution(key.value, req, res)))
+    return undefined;
   if (!planId || !amount || Number(amount) <= 0 || !date) {
     return res.status(400).json({ message: 'Datos inválidos' });
   }
@@ -162,16 +183,22 @@ router.post('/contributions', async (req, res) => {
     where: { id: planId, UserId: req.userId },
   });
   if (!plan) return res.status(403).json({ message: 'Plan no permitido' });
-  const contr = await SavingsContribution.create({
-    planId,
-    amount,
-    date,
-    note: note || null,
-    UserId: req.userId,
-  });
-  const plain = contr.toJSON();
-  delete plain.UserId;
-  res.json(plain);
+  let contr;
+  try {
+    contr = await SavingsContribution.create({
+      planId,
+      amount,
+      date,
+      note: note || null,
+      UserId: req.userId,
+      requestId: key.value,
+    });
+  } catch (err) {
+    if (isDuplicateKey(err, key.value))
+      return replayContribution(key.value, req, res);
+    throw err;
+  }
+  res.json(plainContribution(contr));
 });
 
 // Actualizar contribución manual
@@ -210,9 +237,7 @@ router.put('/contributions/:id', async (req, res) => {
   const fields = parseContributionEdit(req.body);
   if (!fields) return res.status(400).json({ message: 'Datos inválidos' });
   await contr.update(fields);
-  const plainUpd = contr.toJSON();
-  delete plainUpd.UserId;
-  res.json(plainUpd);
+  res.json(plainContribution(contr));
 });
 
 // Eliminar contribución manual

@@ -25,6 +25,33 @@ export async function removeOrphanContributions() {
   return result?.affectedRows ?? 0;
 }
 
+/**
+ * Adds the nullable requestId column and its unique index when missing. The
+ * index must not be declared on the model: sync() would build it on existing
+ * tables before this adds the column, and boot would fail. Checked separately
+ * so a fresh database (column from sync()) also gets the index, without an
+ * ALTER on every boot.
+ */
+async function ensureRequestIdColumn(qi, table, indexName) {
+  const desc = await qi.describeTable(table).catch(() => null);
+  if (!desc) return;
+  if (!desc.requestId) {
+    await qi.addColumn(table, 'requestId', {
+      type: DataTypes.UUID,
+      allowNull: true,
+      defaultValue: null,
+    });
+    console.log(`Migration: added ${table}.requestId column`);
+  }
+  const indexes = await qi.showIndex(table);
+  if (!indexes.some((i) => i.name === indexName)) {
+    await sequelize.query(
+      `ALTER TABLE \`${table}\` ADD UNIQUE INDEX \`${indexName}\` (\`requestId\`)`,
+    );
+    console.log(`Migration: added unique index ${indexName}`);
+  }
+}
+
 export const connectDB = async () => {
   try {
     await sequelize.authenticate();
@@ -216,29 +243,14 @@ export const connectDB = async () => {
       });
       console.log('Migration: added Debts.linkedCategoryId column');
     }
-    // DebtPayments.requestId + its unique index: idempotent payment creation.
-    // Checked separately so a fresh database (column from sync()) also gets
-    // the index, without an ALTER on every boot.
-    const descDebtPayments = await qi
-      .describeTable('DebtPayments')
-      .catch(() => null);
-    if (descDebtPayments) {
-      if (!descDebtPayments.requestId) {
-        await qi.addColumn('DebtPayments', 'requestId', {
-          type: DataTypes.UUID,
-          allowNull: true,
-          defaultValue: null,
-        });
-        console.log('Migration: added DebtPayments.requestId column');
-      }
-      const paymentIndexes = await qi.showIndex('DebtPayments');
-      if (!paymentIndexes.some((i) => i.name === 'uniq_debt_payment_request')) {
-        await sequelize.query(
-          'ALTER TABLE `DebtPayments` ADD UNIQUE INDEX `uniq_debt_payment_request` (`requestId`)',
-        );
-        console.log('Migration: added unique index uniq_debt_payment_request');
-      }
-    }
+    // requestId + unique index for idempotent creates (utils/idempotency.js).
+    await ensureRequestIdColumn(qi, 'DebtPayments', 'uniq_debt_payment_request');
+    await ensureRequestIdColumn(qi, 'Transactions', 'uniq_transaction_request');
+    await ensureRequestIdColumn(
+      qi,
+      'SavingsContributions',
+      'uniq_savings_contribution_request',
+    );
     // Add isExcludedFromTotals to Accounts (cuentas "no integrar" / aisladas)
     const descAccts = await qi.describeTable('Accounts').catch(() => ({}));
     if (!descAccts.isExcludedFromTotals) {
