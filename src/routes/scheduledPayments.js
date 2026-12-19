@@ -9,6 +9,11 @@ import {
   Transaction,
 } from '../models/index.js';
 import { paymentLinkError } from '../utils/paymentLink.js';
+import {
+  formatLocalDate,
+  processScheduledPayments,
+  resumeDueDate,
+} from '../services/scheduledPayments.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -157,15 +162,27 @@ router.put('/:id', async (req, res) => {
       if (methodError) return res.status(400).json({ msg: methodError });
     }
 
+    const todayStr = formatLocalDate(new Date());
+    const wasActive = scheduledPayment.status === 'active';
+    const pausing = wasActive && req.body.status === 'paused';
+    const resuming = !wasActive && req.body.status === 'active';
+
+    // Pausing stops what comes next, not what was already due: record those
+    // occurrences first, so on resume everything from pausedAt on belongs to
+    // the pause and can be skipped (#77).
+    if (pausing) {
+      await processScheduledPayments({ paymentId: scheduledPayment.id });
+      await scheduledPayment.reload();
+    }
+
     // Re-anchor nextDueDate ONLY when the user actually changes startDate, and
     // never move it backwards into the past: a past nextDueDate makes the cron
     // re-materialize every elapsed period, producing duplicate transactions.
     // Editing any other field leaves nextDueDate untouched (the cron owns it).
     // DATEONLY values are 'YYYY-MM-DD' strings, so lexicographic comparison works.
     let nextDueDate = scheduledPayment.nextDueDate;
-    if (startDate && startDate !== scheduledPayment.startDate) {
-      const now = new Date();
-      const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const startChanged = startDate && startDate !== scheduledPayment.startDate;
+    if (startChanged) {
       nextDueDate = startDate > todayStr ? startDate : todayStr;
     }
 
@@ -189,6 +206,24 @@ router.put('/:id', async (req, res) => {
         .status(400)
         .json({ msg: END_BEFORE_START_MSG, message: END_BEFORE_START_MSG });
     }
+    if (pausing) {
+      changes.pauseReason = 'user';
+      changes.pausedAt = todayStr;
+    }
+    if (resuming) {
+      // A new start date already put nextDueDate on or after today.
+      if (!startChanged) {
+        changes.nextDueDate = resumeDueDate(
+          {
+            ...scheduledPayment.get({ plain: true }),
+            period: changes.period ?? scheduledPayment.period,
+          },
+          todayStr,
+        );
+      }
+      changes.pauseReason = null;
+      changes.pausedAt = null;
+    }
     // The payment method decides which link is kept, so CardId/AccountId are
     // only rewritten when the method itself is sent.
     if (paymentMethod !== undefined) {
@@ -198,6 +233,12 @@ router.put('/:id', async (req, res) => {
     }
 
     await scheduledPayment.update(changes);
+    // Record an occurrence due today (or the catch-up after an error pause)
+    // now rather than at the next cron run.
+    if (resuming) {
+      await processScheduledPayments({ paymentId: scheduledPayment.id });
+      await scheduledPayment.reload();
+    }
 
     res.json(scheduledPayment);
   } catch (err) {

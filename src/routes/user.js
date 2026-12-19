@@ -2,7 +2,8 @@ import express from 'express';
 import bcrypt from 'bcrypt';
 import { authMiddleware } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
-import { User } from '../models/index.js';
+import { User, UserBlock } from '../models/index.js';
+import { shortName, uniqueUserCode } from '../utils/userCode.js';
 import { isStrongPassword } from '../utils/password.js';
 import QRCode from 'qrcode';
 import { generateSecret, otpauthUrl, verifyTotp } from '../utils/totp.js';
@@ -38,10 +39,56 @@ router.get('/me', authMiddleware, async (req, res) => {
       budgetAlertsEnabled: user.budgetAlertsEnabled,
       monthlySummaryEnabled: user.monthlySummaryEnabled,
       twoFactorEnabled: user.twoFactorEnabled,
+      userCode: user.userCode,
     });
   } catch (e) {
     res.status(500).json({ message: 'Server error' });
   }
+});
+
+// A new user code, for when the old one was shared too widely (#119).
+const codeLimit = rateLimit((req) => `user-code:${req.userId}`, {
+  limit: 5,
+  windowMs: 60 * 60 * 1000,
+});
+router.post('/me/code/regenerate', authMiddleware, codeLimit, async (req, res) => {
+  const user = await User.findByPk(req.userId);
+  if (!user) return res.status(404).json({ message: 'User not found' });
+  user.userCode = await uniqueUserCode(User);
+  await user.save();
+  res.json({ userCode: user.userCode });
+});
+
+// People this user blocked from sending them debts.
+router.get('/blocks', authMiddleware, async (req, res) => {
+  const blocks = await UserBlock.findAll({
+    where: { blockerId: req.userId },
+    include: [{ model: User, as: 'blocked', attributes: ['publicId', 'name'] }],
+    order: [['createdAt', 'DESC']],
+  });
+  res.json(
+    blocks
+      .filter((b) => b.blocked)
+      .map((b) => ({
+        publicId: b.blocked.publicId,
+        name: shortName(b.blocked.name),
+        blockedAt: b.createdAt,
+      })),
+  );
+});
+
+router.delete('/blocks/:publicId', authMiddleware, async (req, res) => {
+  const blocked = await User.findOne({
+    where: { publicId: req.params.publicId },
+    attributes: ['id'],
+  });
+  const removed = blocked
+    ? await UserBlock.destroy({
+        where: { blockerId: req.userId, blockedId: blocked.id },
+      })
+    : 0;
+  if (!removed) return res.status(404).json({ message: 'Not found' });
+  res.json({ success: true });
 });
 
 router.put(

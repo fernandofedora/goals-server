@@ -6,7 +6,7 @@ import { authMiddleware, superAdminMiddleware } from '../middleware/auth.js';
 import {
   User, Category, Transaction, Card, Budget,
   SavingsPlan, SavingsContribution, Debt, DebtPayment, Account, ScheduledPayment,
-  InvestmentHolding, InvestmentPurchase
+  InvestmentHolding, InvestmentPurchase, Notification, UserBlock
 } from '../models/index.js';
 
 const router = express.Router();
@@ -233,7 +233,14 @@ router.delete('/users/:id', async (req, res) => {
       if (debts.length) {
         await DebtPayment.destroy({ where: { debtId: debts.map((d) => d.id) }, transaction: t });
       }
-      await DebtPayment.destroy({ where: { UserId: userId }, transaction: t });
+      // Payments they made on debts others shared with them stay in the
+      // owner's history, without an author; those debts lose their debtor.
+      await DebtPayment.update({ UserId: null }, { where: { UserId: userId }, transaction: t });
+      await Debt.update(
+        { shareStatus: 'revoked' },
+        { where: { counterpartUserId: userId, shareStatus: ['pending', 'accepted'] }, transaction: t },
+      );
+      await Debt.update({ counterpartUserId: null }, { where: { counterpartUserId: userId }, transaction: t });
       await Debt.destroy({ where: { UserId: userId }, transaction: t });
 
       // Transactions (before categories & accounts)
@@ -260,6 +267,13 @@ router.delete('/users/:id', async (req, res) => {
 
       // Accounts
       await Account.destroy({ where: { UserId: userId }, transaction: t });
+
+      // Notifications and blocks, both ways
+      await Notification.destroy({ where: { UserId: userId }, transaction: t });
+      await UserBlock.destroy({
+        where: { [Op.or]: [{ blockerId: userId }, { blockedId: userId }] },
+        transaction: t,
+      });
 
       // Finally, the user
       await user.destroy({ transaction: t });

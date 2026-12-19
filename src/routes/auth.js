@@ -36,7 +36,7 @@ async function sendSession(res, user) {
   const token = jwt.sign({ id: user.id, isSuperAdmin: user.isSuperAdmin }, process.env.SECRET_KEY, { expiresIn: '7d' });
   const now = new Date();
   await user.update({ lastLoginAt: now });
-  res.json({ token, user: { publicId: user.publicId, name: user.name, email: user.email, createdAt: user.createdAt, lastLoginAt: now, isSuperAdmin: user.isSuperAdmin, canAccessInvestments: user.canAccessInvestments } });
+  res.json({ token, user: { publicId: user.publicId, name: user.name, email: user.email, createdAt: user.createdAt, lastLoginAt: now, isSuperAdmin: user.isSuperAdmin, canAccessInvestments: user.canAccessInvestments, userCode: user.userCode } });
 }
 
 router.post('/register', byIp('register', 10, 60 * MINUTE), async (req, res) => {
