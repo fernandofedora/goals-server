@@ -53,8 +53,6 @@ const SHARE_LINKED = {
 };
 const CODE_NOT_FOUND = { message: 'No encontramos a nadie con ese código' };
 const SHARE_SELF = { message: 'No puedes compartir una deuda contigo mismo' };
-// Same answer whether or not they blocked you: a block is never revealed.
-const SHARE_REFUSED = { message: 'No se puede enviar la deuda a este usuario' };
 const ALREADY_SHARED = { message: 'La deuda ya está compartida' };
 const SHARE_DECLINED = { message: 'Esta persona ya rechazó la deuda' };
 const NOT_SHARED = { message: 'La deuda no está compartida' };
@@ -412,7 +410,9 @@ async function resolveRecipient(code, userId) {
   const blocked = await UserBlock.count({
     where: { blockerId: user.id, blockedId: userId },
   });
-  if (blocked) return { error: [403, SHARE_REFUSED] };
+  // Someone who blocked you looks like a code nobody has, so a block is
+  // never revealed.
+  if (blocked) return { error: [404, CODE_NOT_FOUND] };
   return { user };
 }
 

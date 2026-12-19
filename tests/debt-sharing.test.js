@@ -300,12 +300,17 @@ describe('declining, cancelling, revoking', () => {
       .get('/api/debts/lookup')
       .query({ code: debtor.user.userCode })
       .set(owner.auth);
-    expect(lookup.status).toBe(403);
-    expect(lookup.body.message).toBe('No se puede enviar la deuda a este usuario');
+    // Exactly what an unknown code gets: the block is not revealed.
+    const unknown = await request(app)
+      .get('/api/debts/lookup')
+      .query({ code: 'ZZZZ-ZZZ2' })
+      .set(owner.auth);
+    expect(lookup.status).toBe(404);
+    expect(lookup.body).toEqual(unknown.body);
     const { body: another } = await createDebt();
     const refused = await share(another.publicId);
-    expect(refused.status).toBe(403);
-    expect(refused.body.message).toBe(lookup.body.message);
+    expect(refused.status).toBe(404);
+    expect(refused.body).toEqual(unknown.body);
 
     const unblock = await request(app)
       .delete(`/api/user/blocks/${owner.user.publicId}`)
