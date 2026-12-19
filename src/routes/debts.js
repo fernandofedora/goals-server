@@ -1,5 +1,5 @@
 import express from 'express';
-import { Op } from 'sequelize';
+import { Op, UniqueConstraintError } from 'sequelize';
 import { authMiddleware } from '../middleware/auth.js';
 import { Category, Debt, DebtPayment } from '../models/index.js';
 import { isIsoDate } from '../utils/savingsProgress.js';
@@ -41,6 +41,20 @@ const withLinkedCategory = {
     { model: Category, as: 'linkedCategory', attributes: ['id', 'name', 'type'] },
   ],
 };
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Optional client-generated UUID that makes a create safe to retry: when the
+ * response is lost (slow network, proxy timeout) the client sends the same
+ * key again and gets back what the first request created.
+ */
+function parseRequestKey(value) {
+  if (value === undefined || value === null) return { value: null };
+  if (typeof value !== 'string' || !UUID_RE.test(value)) return { error: true };
+  return { value: value.toLowerCase() };
+}
 
 /** A money value rounded to cents, or null when it is not a valid amount. */
 function parseMoney(value, { allowZero = false } = {}) {
@@ -223,14 +237,42 @@ router.get('/', async (req, res) => {
 });
 
 // Crear deuda
+/**
+ * A retried create returns the debt the first attempt made (200). The check
+ * runs before validation: the retry would otherwise trip over that same debt,
+ * e.g. its linked category is now "taken".
+ */
+async function replayDebt(publicId, req, res) {
+  const debt = await Debt.findOne({ where: { publicId }, ...withLinkedCategory });
+  if (!debt) return false;
+  if (debt.UserId !== req.userId) res.status(400).json(INVALID);
+  else res.status(200).json(serializeDebt(debt, await totalsOf(debt)));
+  return true;
+}
+
 router.post('/', async (req, res) => {
+  const key = parseRequestKey(req.body.publicId);
+  if (key.error) return res.status(400).json(INVALID);
+  if (key.value && (await replayDebt(key.value, req, res))) return undefined;
   const fields = parseDebt(req.body);
   if (!fields) return res.status(400).json(INVALID);
   const problem = await checkLinkedCategory(fields, req.userId, {
     status: fields.status ?? 'active',
   });
   if (problem) return res.status(problem[0]).json(problem[1]);
-  const created = await Debt.create({ ...fields, UserId: req.userId });
+  let created;
+  try {
+    created = await Debt.create({
+      ...fields,
+      ...(key.value && { publicId: key.value }),
+      UserId: req.userId,
+    });
+  } catch (err) {
+    // Two attempts with the same key raced; the other one won.
+    if (key.value && err instanceof UniqueConstraintError)
+      return replayDebt(key.value, req, res);
+    throw err;
+  }
   const debt = await Debt.findByPk(created.id, withLinkedCategory);
   res.status(201).json(serializeDebt(debt, await totalsOf(debt)));
 });
@@ -306,19 +348,45 @@ function parsePayment(body) {
 }
 
 // Registrar abono
+/**
+ * A retried payment returns the one the first attempt recorded (200), before
+ * the balance check: a payment that settled the debt would otherwise be
+ * rejected as "too high" on retry.
+ */
+async function replayPayment(requestId, debt, req, res) {
+  const payment = await DebtPayment.findOne({ where: { requestId } });
+  if (!payment) return false;
+  if (payment.UserId !== req.userId || payment.debtId !== debt.id)
+    res.status(400).json(INVALID);
+  else res.status(200).json(serializePayment(payment));
+  return true;
+}
+
 router.post('/:publicId/payments', async (req, res) => {
   const debt = await findOwnDebt(req);
   if (!debt) return res.status(404).json(NOT_FOUND);
+  const key = parseRequestKey(req.body.requestId);
+  if (key.error) return res.status(400).json(INVALID);
+  if (key.value && (await replayPayment(key.value, debt, req, res)))
+    return undefined;
   const fields = parsePayment(req.body);
   if (!fields) return res.status(400).json(INVALID);
   const { manual, auto } = await totalsOf(debt);
   if (fields.amount > remainingOf(debt, manual, auto) + EPS)
     return res.status(400).json(OVERPAID);
-  const payment = await DebtPayment.create({
-    ...fields,
-    debtId: debt.id,
-    UserId: req.userId,
-  });
+  let payment;
+  try {
+    payment = await DebtPayment.create({
+      ...fields,
+      requestId: key.value,
+      debtId: debt.id,
+      UserId: req.userId,
+    });
+  } catch (err) {
+    if (key.value && err instanceof UniqueConstraintError)
+      return replayPayment(key.value, debt, req, res);
+    throw err;
+  }
   res.status(201).json(serializePayment(payment));
 });
 

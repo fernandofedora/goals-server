@@ -203,6 +203,11 @@ export const DebtPayment = sequelize.define('DebtPayment', {
   amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   date: { type: DataTypes.DATEONLY, allowNull: false },
   note: { type: DataTypes.STRING, allowNull: true },
+  // Client-generated UUID: a retry after a lost response gets back the payment
+  // it already made instead of recording it twice. Its unique index
+  // (uniq_debt_payment_request) comes from a guard in config/db.js; declared
+  // here, sync() would build it on old tables before the column exists.
+  requestId: { type: DataTypes.UUID, allowNull: true },
 });
 
 // One row per alert sent, so each threshold is emailed once per category and month.
