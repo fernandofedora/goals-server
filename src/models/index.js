@@ -364,6 +364,14 @@ export const ScheduledPayment = sequelize.define('ScheduledPayment', {
   occurrences: { type: DataTypes.INTEGER },
   specificDay: { type: DataTypes.INTEGER },
   status: { type: DataTypes.ENUM('active', 'paused'), defaultValue: 'active' },
+  // Who paused it, which decides what resuming does (#77): the user (missed
+  // occurrences are skipped), an error (they are caught up) or the end of the
+  // payment (treated as the user's). Null when active or paused before #77.
+  pauseReason: {
+    type: DataTypes.ENUM('user', 'error', 'completed'),
+    allowNull: true,
+  },
+  pausedAt: { type: DataTypes.DATEONLY, allowNull: true },
   nextDueDate: { type: DataTypes.DATEONLY, allowNull: false },
   paymentMethod: {
     type: DataTypes.ENUM('card', 'cash', 'account'),

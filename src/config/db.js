@@ -243,6 +243,26 @@ export const connectDB = async () => {
       });
       console.log('Migration: added Debts.linkedCategoryId column');
     }
+    // ScheduledPayments.pauseReason / pausedAt (#77).
+    const descScheduled = await qi
+      .describeTable('ScheduledPayments')
+      .catch(() => null);
+    if (descScheduled && !descScheduled.pauseReason) {
+      await qi.addColumn('ScheduledPayments', 'pauseReason', {
+        type: DataTypes.ENUM('user', 'error', 'completed'),
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added ScheduledPayments.pauseReason column');
+    }
+    if (descScheduled && !descScheduled.pausedAt) {
+      await qi.addColumn('ScheduledPayments', 'pausedAt', {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added ScheduledPayments.pausedAt column');
+    }
     // requestId + unique index for idempotent creates (utils/idempotency.js).
     await ensureRequestIdColumn(qi, 'DebtPayments', 'uniq_debt_payment_request');
     await ensureRequestIdColumn(qi, 'Transactions', 'uniq_transaction_request');
