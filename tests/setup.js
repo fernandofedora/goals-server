@@ -12,6 +12,8 @@ vi.mock('../src/utils/mail.js', () => ({
   sendResetPasswordEmail: vi.fn(async () => {}),
   sendBudgetAlertEmail: vi.fn(async () => {}),
   sendMonthlySummaryEmail: vi.fn(async () => {}),
+  sendDebtReceived: vi.fn(async () => {}),
+  sendDebtExpiring: vi.fn(async () => {}),
 }));
 
 afterAll(async () => {

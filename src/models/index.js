@@ -1,5 +1,6 @@
 import { DataTypes } from 'sequelize';
 import { sequelize } from '../config/db.js';
+import { uniqueUserCode } from '../utils/userCode.js';
 
 export const User = sequelize.define('User', {
   id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
@@ -66,6 +67,15 @@ export const User = sequelize.define('User', {
   twoFactorRecoveryCodes: { type: DataTypes.TEXT, allowNull: true },
   // Last accepted time step, so a code can't be used twice.
   twoFactorLastStep: { type: DataTypes.INTEGER, allowNull: true },
+  // Short shareable code (XXXX-XXXX, utils/userCode.js) others use to send
+  // this user a debt. Unique index uniq_user_code comes from a guard in
+  // config/db.js, which also backfills existing users.
+  userCode: { type: DataTypes.STRING(9), allowNull: true },
+});
+
+User.addHook('beforeCreate', async (user, options) => {
+  if (!user.userCode)
+    user.userCode = await uniqueUserCode(User, { transaction: options.transaction });
 });
 
 export const Category = sequelize.define('Category', {
@@ -122,6 +132,9 @@ export const Transaction = sequelize.define('Transaction', {
   // hidden container and its parts carry the categories and amounts.
   isSplitContainer: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
   splitOfId: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null },
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
+  requestId: { type: DataTypes.UUID, allowNull: true },
 }, {
   // Every query sees the parts, never the container, so totals count a split
   // purchase once. Code that needs the container calls Transaction.unscoped().
@@ -160,6 +173,9 @@ export const SavingsContribution = sequelize.define('SavingsContribution', {
   amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   date: { type: DataTypes.DATEONLY, allowNull: false },
   note: { type: DataTypes.STRING, allowNull: true },
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
+  requestId: { type: DataTypes.UUID, allowNull: true },
 });
 
 // Money lent (owed_to_me) or borrowed (i_owe). Kept apart from transactions,
@@ -196,6 +212,31 @@ export const Debt = sequelize.define('Debt', {
   // Transactions in this category (and its subcategories) from startDate on
   // count as payments: expense for i_owe, income for owed_to_me.
   linkedCategoryId: { type: DataTypes.INTEGER, allowNull: true },
+  // Sharing an owed_to_me debt with the person who owes it (#119). They see
+  // it as "I owe" and, once accepted, record the payments. Lifecycle and
+  // rules in routes/debts.js and services/debtShares.js. Columns come from
+  // guards in config/db.js on existing databases; no FK, so deleting the
+  // debtor only clears the link.
+  counterpartUserId: { type: DataTypes.INTEGER, allowNull: true },
+  shareStatus: {
+    type: DataTypes.ENUM(
+      'none',
+      'pending',
+      'accepted',
+      'declined',
+      'expired',
+      'cancelled',
+      'revoked',
+    ),
+    allowNull: false,
+    defaultValue: 'none',
+  },
+  sharedAt: { type: DataTypes.DATE, allowNull: true },
+  // A pending share nobody answered by then counts as expired, whether or not
+  // the daily job has stored it yet.
+  shareExpiresAt: { type: DataTypes.DATE, allowNull: true },
+  respondedAt: { type: DataTypes.DATE, allowNull: true },
+  reminderSentAt: { type: DataTypes.DATE, allowNull: true },
 });
 
 export const DebtPayment = sequelize.define('DebtPayment', {
@@ -203,10 +244,8 @@ export const DebtPayment = sequelize.define('DebtPayment', {
   amount: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   date: { type: DataTypes.DATEONLY, allowNull: false },
   note: { type: DataTypes.STRING, allowNull: true },
-  // Client-generated UUID: a retry after a lost response gets back the payment
-  // it already made instead of recording it twice. Its unique index
-  // (uniq_debt_payment_request) comes from a guard in config/db.js; declared
-  // here, sync() would build it on old tables before the column exists.
+  // Idempotency key of a create (utils/idempotency.js); unique index from a
+  // guard in config/db.js, not declared here.
   requestId: { type: DataTypes.UUID, allowNull: true },
 });
 
@@ -360,6 +399,14 @@ export const ScheduledPayment = sequelize.define('ScheduledPayment', {
   occurrences: { type: DataTypes.INTEGER },
   specificDay: { type: DataTypes.INTEGER },
   status: { type: DataTypes.ENUM('active', 'paused'), defaultValue: 'active' },
+  // Who paused it, which decides what resuming does (#77): the user (missed
+  // occurrences are skipped), an error (they are caught up) or the end of the
+  // payment (treated as the user's). Null when active or paused before #77.
+  pauseReason: {
+    type: DataTypes.ENUM('user', 'error', 'completed'),
+    allowNull: true,
+  },
+  pausedAt: { type: DataTypes.DATEONLY, allowNull: true },
   nextDueDate: { type: DataTypes.DATEONLY, allowNull: false },
   paymentMethod: {
     type: DataTypes.ENUM('card', 'cash', 'account'),
@@ -549,10 +596,42 @@ Debt.belongsTo(Category, {
   as: 'linkedCategory',
   foreignKey: 'linkedCategoryId',
 });
+Debt.belongsTo(User, {
+  as: 'counterpart',
+  foreignKey: 'counterpartUserId',
+  constraints: false,
+});
 Debt.hasMany(DebtPayment, { foreignKey: 'debtId', onDelete: 'CASCADE' });
 DebtPayment.belongsTo(Debt, { foreignKey: 'debtId' });
 User.hasMany(DebtPayment);
 DebtPayment.belongsTo(User);
+
+// In-app notifications (utils/notify.js), newest first per user.
+export const Notification = sequelize.define(
+  'Notification',
+  {
+    id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+    type: { type: DataTypes.STRING(40), allowNull: false },
+    data: { type: DataTypes.JSON, allowNull: false, defaultValue: {} },
+    readAt: { type: DataTypes.DATE, allowNull: true },
+  },
+  { indexes: [{ name: 'idx_notifications_user_read', fields: ['UserId', 'readAt'] }] },
+);
+User.hasMany(Notification);
+Notification.belongsTo(User);
+
+// blockerId doesn't want to receive anything from blockedId (debt sharing).
+export const UserBlock = sequelize.define(
+  'UserBlock',
+  {
+    id: { type: DataTypes.INTEGER, autoIncrement: true, primaryKey: true },
+    blockerId: { type: DataTypes.INTEGER, allowNull: false },
+    blockedId: { type: DataTypes.INTEGER, allowNull: false },
+  },
+  { indexes: [{ name: 'uniq_user_block', unique: true, fields: ['blockerId', 'blockedId'] }] },
+);
+UserBlock.belongsTo(User, { as: 'blocked', foreignKey: 'blockedId' });
+UserBlock.belongsTo(User, { as: 'blocker', foreignKey: 'blockerId' });
 
 User.hasMany(Account);
 Account.belongsTo(User);

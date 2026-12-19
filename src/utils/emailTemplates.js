@@ -351,3 +351,98 @@ export function monthlySummaryEmail({ name, language, currency, month, summary, 
     text: `${text.join('\n')}\n`,
   };
 }
+
+// Debt sharing (#119). `fromName` is the sender as others see them ("María G."),
+// `url` opens the debt in the app.
+const DEBT_RECEIVED_COPY = {
+  es: {
+    subject: (from) => `${from} te envió una deuda para confirmar`,
+    preheader: (amount) => `Por ${amount}. Tienes 15 días para responder.`,
+    greeting: (name) => `Hola, ${name}`,
+    body: (from, debt, amount) =>
+      `<strong>${from}</strong> registró en Goals que le debes <strong>${amount}</strong> (${debt}) y te la envió para que la confirmes.`,
+    deadline: (date) =>
+      `Puedes aceptarla o rechazarla hasta el <strong>${date}</strong>. Si no respondes, la solicitud expira y no se acepta sola.`,
+    cta: 'Revisar la deuda',
+    footer: 'Si no conoces a esta persona, rechaza la deuda; puedes bloquearla al hacerlo.',
+  },
+  en: {
+    subject: (from) => `${from} sent you a debt to confirm`,
+    preheader: (amount) => `For ${amount}. You have 15 days to respond.`,
+    greeting: (name) => `Hi ${name}`,
+    body: (from, debt, amount) =>
+      `<strong>${from}</strong> recorded in Goals that you owe them <strong>${amount}</strong> (${debt}) and sent it to you to confirm.`,
+    deadline: (date) =>
+      `You can accept or decline it until <strong>${date}</strong>. If you don't respond, the request expires; it is never accepted on its own.`,
+    cta: 'Review the debt',
+    footer: "If you don't know this person, decline the debt; you can block them when you do.",
+  },
+};
+
+const DEBT_EXPIRING_COPY = {
+  es: {
+    subject: (from) => `Quedan pocos días para responder a ${from}`,
+    preheader: (days) => `La solicitud expira en ${days} días.`,
+    greeting: (name) => `Hola, ${name}`,
+    body: (from, debt, amount, days) =>
+      `La deuda de <strong>${amount}</strong> que te envió <strong>${from}</strong> (${debt}) sigue sin respuesta. Expira en <strong>${days} días</strong>.`,
+    cta: 'Responder ahora',
+    footer: 'Solo te enviamos este recordatorio una vez.',
+  },
+  en: {
+    subject: (from) => `A few days left to respond to ${from}`,
+    preheader: (days) => `The request expires in ${days} days.`,
+    greeting: (name) => `Hi ${name}`,
+    body: (from, debt, amount, days) =>
+      `The <strong>${amount}</strong> debt <strong>${from}</strong> sent you (${debt}) still has no answer. It expires in <strong>${days} days</strong>.`,
+    cta: 'Respond now',
+    footer: 'We only send this reminder once.',
+  },
+};
+
+const stripTags = (html) => html.replace(/<\/?strong>/g, '');
+
+export function debtReceivedEmail({ name, language, fromName, debtName, amount, currency, expiresAt, url }) {
+  const lang = pickLang(language);
+  const c = DEBT_RECEIVED_COPY[lang];
+  const money = formatMoney(amount, currency || 'USD');
+  const date = new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'es', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(expiresAt));
+  const subject = c.subject(fromName);
+  const body = c.body(escapeHtml(fromName), escapeHtml(debtName), escapeHtml(money));
+  const deadline = c.deadline(escapeHtml(date));
+  return {
+    subject,
+    html: renderLayout({
+      lang,
+      title: subject,
+      preheader: c.preheader(money),
+      bodyHtml: h1(c.greeting(escapeHtml(name))) + p(body) + p(deadline) + button(url, c.cta),
+      footerNote: c.footer,
+    }),
+    text: `${c.greeting(name)}\n\n${stripTags(c.body(fromName, debtName, money))}\n\n${stripTags(c.deadline(date))}\n\n${c.cta}: ${url}\n\n${c.footer}\n`,
+  };
+}
+
+export function debtExpiringEmail({ name, language, fromName, debtName, amount, currency, daysLeft, url }) {
+  const lang = pickLang(language);
+  const c = DEBT_EXPIRING_COPY[lang];
+  const money = formatMoney(amount, currency || 'USD');
+  const subject = c.subject(fromName);
+  const body = c.body(escapeHtml(fromName), escapeHtml(debtName), escapeHtml(money), daysLeft);
+  return {
+    subject,
+    html: renderLayout({
+      lang,
+      title: subject,
+      preheader: c.preheader(daysLeft),
+      bodyHtml: h1(c.greeting(escapeHtml(name))) + p(body) + button(url, c.cta),
+      footerNote: c.footer,
+    }),
+    text: `${c.greeting(name)}\n\n${stripTags(c.body(fromName, debtName, money, daysLeft))}\n\n${c.cta}: ${url}\n\n${c.footer}\n`,
+  };
+}

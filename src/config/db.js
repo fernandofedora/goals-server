@@ -25,6 +25,91 @@ export async function removeOrphanContributions() {
   return result?.affectedRows ?? 0;
 }
 
+/**
+ * Adds the nullable requestId column and its unique index when missing. The
+ * index must not be declared on the model: sync() would build it on existing
+ * tables before this adds the column, and boot would fail. Checked separately
+ * so a fresh database (column from sync()) also gets the index, without an
+ * ALTER on every boot.
+ */
+async function ensureRequestIdColumn(qi, table, indexName) {
+  const desc = await qi.describeTable(table).catch(() => null);
+  if (!desc) return;
+  if (!desc.requestId) {
+    await qi.addColumn(table, 'requestId', {
+      type: DataTypes.UUID,
+      allowNull: true,
+      defaultValue: null,
+    });
+    console.log(`Migration: added ${table}.requestId column`);
+  }
+  const indexes = await qi.showIndex(table);
+  if (!indexes.some((i) => i.name === indexName)) {
+    await sequelize.query(
+      `ALTER TABLE \`${table}\` ADD UNIQUE INDEX \`${indexName}\` (\`requestId\`)`,
+    );
+    console.log(`Migration: added unique index ${indexName}`);
+  }
+}
+
+const DEBT_SHARE_STATUSES = [
+  'none',
+  'pending',
+  'accepted',
+  'declined',
+  'expired',
+  'cancelled',
+  'revoked',
+];
+
+/** Debts.counterpartUserId, shareStatus and the share dates (#119), plus the index the debtor's lookups use. */
+async function ensureDebtShareColumns(qi) {
+  const desc = await qi.describeTable('Debts').catch(() => null);
+  if (!desc) return;
+  const columns = {
+    counterpartUserId: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null },
+    shareStatus: {
+      type: DataTypes.ENUM(...DEBT_SHARE_STATUSES),
+      allowNull: false,
+      defaultValue: 'none',
+    },
+    sharedAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    shareExpiresAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    respondedAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    reminderSentAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+  };
+  for (const [name, spec] of Object.entries(columns)) {
+    if (desc[name]) continue;
+    await qi.addColumn('Debts', name, spec);
+    console.log(`Migration: added Debts.${name} column`);
+  }
+  const indexes = await qi.showIndex('Debts');
+  if (!indexes.some((i) => i.name === 'idx_debts_counterpart')) {
+    await sequelize.query(
+      'ALTER TABLE `Debts` ADD INDEX `idx_debts_counterpart` (`counterpartUserId`, `shareStatus`)',
+    );
+    console.log('Migration: added index idx_debts_counterpart');
+  }
+}
+
+/** Gives every user without a userCode one (#119). Returns how many. */
+export async function backfillUserCodes() {
+  const { generateUserCode } = await import('../utils/userCode.js');
+  const [missing] = await sequelize.query('SELECT id FROM Users WHERE userCode IS NULL');
+  if (!missing.length) return 0;
+  const [rows] = await sequelize.query('SELECT userCode FROM Users WHERE userCode IS NOT NULL');
+  const taken = new Set(rows.map((r) => r.userCode));
+  for (const { id } of missing) {
+    let code = generateUserCode();
+    while (taken.has(code)) code = generateUserCode();
+    taken.add(code);
+    await sequelize.query('UPDATE Users SET userCode = ? WHERE id = ? AND userCode IS NULL', {
+      replacements: [code, id],
+    });
+  }
+  return missing.length;
+}
+
 export const connectDB = async () => {
   try {
     await sequelize.authenticate();
@@ -216,29 +301,57 @@ export const connectDB = async () => {
       });
       console.log('Migration: added Debts.linkedCategoryId column');
     }
-    // DebtPayments.requestId + its unique index: idempotent payment creation.
-    // Checked separately so a fresh database (column from sync()) also gets
-    // the index, without an ALTER on every boot.
-    const descDebtPayments = await qi
-      .describeTable('DebtPayments')
-      .catch(() => null);
-    if (descDebtPayments) {
-      if (!descDebtPayments.requestId) {
-        await qi.addColumn('DebtPayments', 'requestId', {
-          type: DataTypes.UUID,
-          allowNull: true,
-          defaultValue: null,
-        });
-        console.log('Migration: added DebtPayments.requestId column');
-      }
-      const paymentIndexes = await qi.showIndex('DebtPayments');
-      if (!paymentIndexes.some((i) => i.name === 'uniq_debt_payment_request')) {
+    // Debt sharing columns (#119).
+    await ensureDebtShareColumns(qi);
+    // Users.userCode (#119): add, backfill everyone without one, then index.
+    const descUsers = await qi.describeTable('Users').catch(() => null);
+    if (descUsers && !descUsers.userCode) {
+      await qi.addColumn('Users', 'userCode', {
+        type: DataTypes.STRING(9),
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added Users.userCode column');
+    }
+    if (descUsers) {
+      const filled = await backfillUserCodes();
+      if (filled) console.log(`Migration: gave ${filled} user(s) a userCode`);
+      const userIndexes = await qi.showIndex('Users');
+      if (!userIndexes.some((i) => i.name === 'uniq_user_code')) {
         await sequelize.query(
-          'ALTER TABLE `DebtPayments` ADD UNIQUE INDEX `uniq_debt_payment_request` (`requestId`)',
+          'ALTER TABLE `Users` ADD UNIQUE INDEX `uniq_user_code` (`userCode`)',
         );
-        console.log('Migration: added unique index uniq_debt_payment_request');
+        console.log('Migration: added unique index uniq_user_code');
       }
     }
+    // ScheduledPayments.pauseReason / pausedAt (#77).
+    const descScheduled = await qi
+      .describeTable('ScheduledPayments')
+      .catch(() => null);
+    if (descScheduled && !descScheduled.pauseReason) {
+      await qi.addColumn('ScheduledPayments', 'pauseReason', {
+        type: DataTypes.ENUM('user', 'error', 'completed'),
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added ScheduledPayments.pauseReason column');
+    }
+    if (descScheduled && !descScheduled.pausedAt) {
+      await qi.addColumn('ScheduledPayments', 'pausedAt', {
+        type: DataTypes.DATEONLY,
+        allowNull: true,
+        defaultValue: null,
+      });
+      console.log('Migration: added ScheduledPayments.pausedAt column');
+    }
+    // requestId + unique index for idempotent creates (utils/idempotency.js).
+    await ensureRequestIdColumn(qi, 'DebtPayments', 'uniq_debt_payment_request');
+    await ensureRequestIdColumn(qi, 'Transactions', 'uniq_transaction_request');
+    await ensureRequestIdColumn(
+      qi,
+      'SavingsContributions',
+      'uniq_savings_contribution_request',
+    );
     // Add isExcludedFromTotals to Accounts (cuentas "no integrar" / aisladas)
     const descAccts = await qi.describeTable('Accounts').catch(() => ({}));
     if (!descAccts.isExcludedFromTotals) {
