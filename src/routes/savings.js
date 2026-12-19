@@ -7,6 +7,7 @@ import {
   planTotals,
 } from '../utils/savingsProgress.js';
 import { Op } from 'sequelize';
+import { sequelize } from '../config/db.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -139,7 +140,15 @@ router.delete('/plans/:id', async (req, res) => {
     where: { id: req.params.id, UserId: req.userId },
   });
   if (!plan) return res.status(404).json({ message: 'Plan no encontrado' });
-  await plan.destroy();
+  // The FK is ON DELETE SET NULL, so contributions must go first or they stay
+  // behind with planId = NULL, invisible and impossible to clean up (#121).
+  await sequelize.transaction(async (transaction) => {
+    await SavingsContribution.destroy({
+      where: { planId: plan.id },
+      transaction,
+    });
+    await plan.destroy({ transaction });
+  });
   res.json({ success: true });
 });
 
@@ -166,6 +175,31 @@ router.post('/contributions', async (req, res) => {
 });
 
 // Actualizar contribución manual
+// Same rules as creating a contribution (#122). An omitted note keeps the
+// current one; null or blank clears it.
+function parseContributionEdit(body) {
+  const raw = body.amount;
+  const amount =
+    typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')
+      ? Number(raw)
+      : NaN;
+  if (
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > 99999999.99 ||
+    !isIsoDate(body.date)
+  )
+    return null;
+  const fields = { amount, date: body.date };
+  if (body.note !== undefined) {
+    if (body.note !== null && typeof body.note !== 'string') return null;
+    const note = body.note?.trim() || null;
+    if (note && note.length > 255) return null;
+    fields.note = note;
+  }
+  return fields;
+}
+
 router.put('/contributions/:id', async (req, res) => {
   const contr = await SavingsContribution.findOne({
     where: { id: req.params.id, UserId: req.userId },
@@ -173,8 +207,9 @@ router.put('/contributions/:id', async (req, res) => {
   });
   if (!contr)
     return res.status(404).json({ message: 'Contribución no encontrada' });
-  const { amount, date, note } = req.body;
-  await contr.update({ amount, date, note: note ?? contr.note });
+  const fields = parseContributionEdit(req.body);
+  if (!fields) return res.status(400).json({ message: 'Datos inválidos' });
+  await contr.update(fields);
   const plainUpd = contr.toJSON();
   delete plainUpd.UserId;
   res.json(plainUpd);

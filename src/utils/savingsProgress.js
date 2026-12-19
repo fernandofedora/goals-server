@@ -12,10 +12,13 @@ const dayNumber = (iso) => {
 };
 const round2 = (n) => Math.round(n * 100) / 100;
 
-export const isIsoDate = (value) =>
-  typeof value === 'string' &&
-  DATE_RE.test(value) &&
-  !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+// Date.parse rolls 2026-02-31 over to March 3rd, and MySQL then rejects the
+// value with a 500, so the parsed date has to round-trip to the same string.
+export const isIsoDate = (value) => {
+  if (typeof value !== 'string' || !DATE_RE.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 10) === value;
+};
 
 /**
  * Where a dated goal stands today. The expected amount grows linearly from the

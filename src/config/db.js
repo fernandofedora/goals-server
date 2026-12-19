@@ -16,6 +16,15 @@ export const sequelize = new Sequelize(
   },
 );
 
+// Contributions left with planId = NULL by plan deletes before #121 can't be
+// seen or removed from the app. Cheap and idempotent, so it runs on every boot.
+export async function removeOrphanContributions() {
+  const [result] = await sequelize.query(
+    'DELETE FROM SavingsContributions WHERE planId IS NULL',
+  );
+  return result?.affectedRows ?? 0;
+}
+
 export const connectDB = async () => {
   try {
     await sequelize.authenticate();
@@ -190,6 +199,9 @@ export const connectDB = async () => {
       });
       console.log('Migration: added SavingsPlans.initialAmount column');
     }
+    const orphans = await removeOrphanContributions();
+    if (orphans)
+      console.log(`Migration: removed ${orphans} orphaned savings contribution(s)`);
     // Debts.linkedCategoryId (#120). The table already exists where phase 1
     // was deployed; a fresh database gets the column from sync().
     const descDebts = await qi.describeTable('Debts').catch(() => null);
@@ -203,6 +215,29 @@ export const connectDB = async () => {
         onDelete: 'SET NULL',
       });
       console.log('Migration: added Debts.linkedCategoryId column');
+    }
+    // DebtPayments.requestId + its unique index: idempotent payment creation.
+    // Checked separately so a fresh database (column from sync()) also gets
+    // the index, without an ALTER on every boot.
+    const descDebtPayments = await qi
+      .describeTable('DebtPayments')
+      .catch(() => null);
+    if (descDebtPayments) {
+      if (!descDebtPayments.requestId) {
+        await qi.addColumn('DebtPayments', 'requestId', {
+          type: DataTypes.UUID,
+          allowNull: true,
+          defaultValue: null,
+        });
+        console.log('Migration: added DebtPayments.requestId column');
+      }
+      const paymentIndexes = await qi.showIndex('DebtPayments');
+      if (!paymentIndexes.some((i) => i.name === 'uniq_debt_payment_request')) {
+        await sequelize.query(
+          'ALTER TABLE `DebtPayments` ADD UNIQUE INDEX `uniq_debt_payment_request` (`requestId`)',
+        );
+        console.log('Migration: added unique index uniq_debt_payment_request');
+      }
     }
     // Add isExcludedFromTotals to Accounts (cuentas "no integrar" / aisladas)
     const descAccts = await qi.describeTable('Accounts').catch(() => ({}));
