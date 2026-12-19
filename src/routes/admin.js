@@ -233,7 +233,14 @@ router.delete('/users/:id', async (req, res) => {
       if (debts.length) {
         await DebtPayment.destroy({ where: { debtId: debts.map((d) => d.id) }, transaction: t });
       }
-      await DebtPayment.destroy({ where: { UserId: userId }, transaction: t });
+      // Payments they made on debts others shared with them stay in the
+      // owner's history, without an author; those debts lose their debtor.
+      await DebtPayment.update({ UserId: null }, { where: { UserId: userId }, transaction: t });
+      await Debt.update(
+        { shareStatus: 'revoked' },
+        { where: { counterpartUserId: userId, shareStatus: ['pending', 'accepted'] }, transaction: t },
+      );
+      await Debt.update({ counterpartUserId: null }, { where: { counterpartUserId: userId }, transaction: t });
       await Debt.destroy({ where: { UserId: userId }, transaction: t });
 
       // Transactions (before categories & accounts)

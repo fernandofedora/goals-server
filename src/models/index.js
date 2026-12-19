@@ -212,6 +212,31 @@ export const Debt = sequelize.define('Debt', {
   // Transactions in this category (and its subcategories) from startDate on
   // count as payments: expense for i_owe, income for owed_to_me.
   linkedCategoryId: { type: DataTypes.INTEGER, allowNull: true },
+  // Sharing an owed_to_me debt with the person who owes it (#119). They see
+  // it as "I owe" and, once accepted, record the payments. Lifecycle and
+  // rules in routes/debts.js and services/debtShares.js. Columns come from
+  // guards in config/db.js on existing databases; no FK, so deleting the
+  // debtor only clears the link.
+  counterpartUserId: { type: DataTypes.INTEGER, allowNull: true },
+  shareStatus: {
+    type: DataTypes.ENUM(
+      'none',
+      'pending',
+      'accepted',
+      'declined',
+      'expired',
+      'cancelled',
+      'revoked',
+    ),
+    allowNull: false,
+    defaultValue: 'none',
+  },
+  sharedAt: { type: DataTypes.DATE, allowNull: true },
+  // A pending share nobody answered by then counts as expired, whether or not
+  // the daily job has stored it yet.
+  shareExpiresAt: { type: DataTypes.DATE, allowNull: true },
+  respondedAt: { type: DataTypes.DATE, allowNull: true },
+  reminderSentAt: { type: DataTypes.DATE, allowNull: true },
 });
 
 export const DebtPayment = sequelize.define('DebtPayment', {
@@ -570,6 +595,11 @@ Debt.belongsTo(User);
 Debt.belongsTo(Category, {
   as: 'linkedCategory',
   foreignKey: 'linkedCategoryId',
+});
+Debt.belongsTo(User, {
+  as: 'counterpart',
+  foreignKey: 'counterpartUserId',
+  constraints: false,
 });
 Debt.hasMany(DebtPayment, { foreignKey: 'debtId', onDelete: 'CASCADE' });
 DebtPayment.belongsTo(Debt, { foreignKey: 'debtId' });

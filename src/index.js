@@ -1,7 +1,7 @@
 import dotenv from 'dotenv';
 import { app } from './app.js';
 import { connectDB } from './config/db.js';
-import { processScheduledPayments, runMonthlySummaries } from './cron.js';
+import { processScheduledPayments, runDebtShares, runMonthlySummaries } from './cron.js';
 import { ensureCatalog } from './services/marketData/index.js';
 import { migrateCategoryBudgets } from './services/spendingBudgets.js';
 
@@ -38,6 +38,7 @@ app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
     if (moved) console.log(`Migration: moved ${moved} category budget(s) to flexible budgets`);
     await processScheduledPayments();
     await runMonthlySummaries();
+    await runDebtShares();
   } catch (err) {
     console.error('Startup initialization error:', err);
   }

@@ -52,6 +52,46 @@ async function ensureRequestIdColumn(qi, table, indexName) {
   }
 }
 
+const DEBT_SHARE_STATUSES = [
+  'none',
+  'pending',
+  'accepted',
+  'declined',
+  'expired',
+  'cancelled',
+  'revoked',
+];
+
+/** Debts.counterpartUserId, shareStatus and the share dates (#119), plus the index the debtor's lookups use. */
+async function ensureDebtShareColumns(qi) {
+  const desc = await qi.describeTable('Debts').catch(() => null);
+  if (!desc) return;
+  const columns = {
+    counterpartUserId: { type: DataTypes.INTEGER, allowNull: true, defaultValue: null },
+    shareStatus: {
+      type: DataTypes.ENUM(...DEBT_SHARE_STATUSES),
+      allowNull: false,
+      defaultValue: 'none',
+    },
+    sharedAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    shareExpiresAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    respondedAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+    reminderSentAt: { type: DataTypes.DATE, allowNull: true, defaultValue: null },
+  };
+  for (const [name, spec] of Object.entries(columns)) {
+    if (desc[name]) continue;
+    await qi.addColumn('Debts', name, spec);
+    console.log(`Migration: added Debts.${name} column`);
+  }
+  const indexes = await qi.showIndex('Debts');
+  if (!indexes.some((i) => i.name === 'idx_debts_counterpart')) {
+    await sequelize.query(
+      'ALTER TABLE `Debts` ADD INDEX `idx_debts_counterpart` (`counterpartUserId`, `shareStatus`)',
+    );
+    console.log('Migration: added index idx_debts_counterpart');
+  }
+}
+
 /** Gives every user without a userCode one (#119). Returns how many. */
 export async function backfillUserCodes() {
   const { generateUserCode } = await import('../utils/userCode.js');
@@ -261,6 +301,8 @@ export const connectDB = async () => {
       });
       console.log('Migration: added Debts.linkedCategoryId column');
     }
+    // Debt sharing columns (#119).
+    await ensureDebtShareColumns(qi);
     // Users.userCode (#119): add, backfill everyone without one, then index.
     const descUsers = await qi.describeTable('Users').catch(() => null);
     if (descUsers && !descUsers.userCode) {

@@ -1,6 +1,8 @@
 import nodemailer from 'nodemailer';
 import {
   budgetAlertEmail,
+  debtExpiringEmail,
+  debtReceivedEmail,
   monthlySummaryEmail,
   resetPasswordEmail,
   verificationEmail,
@@ -52,3 +54,10 @@ export const sendMonthlySummaryEmail = ({ user, month, summary }) => {
     { 'List-Unsubscribe': `<${unsubscribe}>` },
   );
 };
+
+// Debt sharing (#119): `user` is the recipient (the debtor).
+export const sendDebtReceived = ({ user, ...fields }) =>
+  send(user.email, debtReceivedEmail({ name: user.name, language: user.language, ...fields }));
+
+export const sendDebtExpiring = ({ user, ...fields }) =>
+  send(user.email, debtExpiringEmail({ name: user.name, language: user.language, ...fields }));

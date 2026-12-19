@@ -6,6 +6,7 @@ import { recordNetWorthSnapshots } from './services/netWorth.js';
 import { sendMonthlySummaries } from './services/monthlySummary.js';
 import { recordPortfolioSnapshots } from './services/portfolioHistory.js';
 import { cleanupNotifications } from './utils/notify.js';
+import { processDebtShares } from './services/debtShares.js';
 
 // Kept here for existing imports (index.js, tests); the logic lives in the service.
 export {
@@ -81,3 +82,18 @@ cron.schedule('15 3 * * *', async () => {
     console.error('Notification cleanup failed:', err.message);
   }
 });
+
+// Shared debts (#119): the day-12 reminder and storing expired shares. Its own
+// try/catch, apart from scheduled payments. index.js also runs it at startup:
+// the host sleeps when idle and may miss 9:00.
+export const runDebtShares = async () => {
+  try {
+    const { reminded, expired } = await processDebtShares();
+    if (reminded || expired)
+      console.log(`Debt shares: ${reminded} reminder(s), ${expired} expired`);
+  } catch (err) {
+    console.error('Debt shares job failed:', err.message);
+  }
+};
+
+cron.schedule('0 9 * * *', runDebtShares);
