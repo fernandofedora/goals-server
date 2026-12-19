@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app.js';
 import { Category, Debt, DebtPayment, Transaction, User } from '../src/models/index.js';
@@ -398,5 +399,127 @@ describe('/api/debts with a linked category', () => {
     const { body } = await request(app).get(`/api/debts/${debt.publicId}`).set(auth);
     expect(body.linkedCategoryId).toBeNull();
     expect(body.progress.totalAuto).toBe(0);
+  });
+});
+
+// A slow request can time out on the client after the server already saved
+// it; the retry must not save it twice.
+describe('/api/debts retries after a lost response', () => {
+  let user;
+  let auth;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-01T12:00:00Z'));
+    ({ user, auth } = await createUser());
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const create = (body = {}, headers = auth) =>
+    request(app)
+      .post('/api/debts')
+      .set(headers)
+      .send({ name: 'Préstamo a Juan', direction: 'owed_to_me', principalAmount: 100, ...body });
+
+  const pay = (publicId, body = {}, headers = auth) =>
+    request(app)
+      .post(`/api/debts/${publicId}/payments`)
+      .set(headers)
+      .send({ amount: 25, date: '2026-03-02', ...body });
+
+  it('returns the debt the first attempt created instead of a second one', async () => {
+    const key = randomUUID();
+    const first = await create({ publicId: key });
+    expect(first.status).toBe(201);
+    expect(first.body.publicId).toBe(key);
+
+    const retry = await create({ publicId: key });
+    expect(retry.status).toBe(200);
+    expect(retry.body.publicId).toBe(key);
+    expect(await Debt.count({ where: { UserId: user.id } })).toBe(1);
+  });
+
+  it('accepts an upper-case key and stores it lower-case', async () => {
+    const key = randomUUID();
+    const res = await create({ publicId: key.toUpperCase() });
+    expect(res.status).toBe(201);
+    expect(res.body.publicId).toBe(key);
+    expect((await create({ publicId: key })).status).toBe(200);
+  });
+
+  it('replays even when the first attempt took the linked category', async () => {
+    const category = await createCategory(user, 'Devolución Juan', 'income');
+    const key = randomUUID();
+    const body = { publicId: key, linkedCategoryId: category.id };
+    expect((await create(body)).status).toBe(201);
+    const retry = await create(body);
+    expect(retry.status).toBe(200);
+    expect(retry.body.linkedCategory).toMatchObject({ id: category.id });
+  });
+
+  it('keeps creating new debts without a key, and rejects a malformed one', async () => {
+    expect((await create()).status).toBe(201);
+    expect((await create()).status).toBe(201);
+    expect(await Debt.count({ where: { UserId: user.id } })).toBe(2);
+    expect((await create({ publicId: 'not-a-uuid' })).status).toBe(400);
+    expect((await create({ publicId: 42 })).status).toBe(400);
+  });
+
+  it("does not reveal or return another user's debt for a reused key", async () => {
+    const key = randomUUID();
+    await create({ publicId: key });
+    const stranger = await createUser();
+    const res = await create({ publicId: key }, stranger.auth);
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('Datos inválidos');
+    expect(await Debt.count({ where: { UserId: stranger.user.id } })).toBe(0);
+  });
+
+  it('returns the payment the first attempt recorded, even if it settled the debt', async () => {
+    const { body: debt } = await create();
+    const requestId = randomUUID();
+    const first = await pay(debt.publicId, { amount: 100, requestId });
+    expect(first.status).toBe(201);
+
+    const retry = await pay(debt.publicId, { amount: 100, requestId });
+    expect(retry.status).toBe(200);
+    expect(retry.body.id).toBe(first.body.id);
+    expect(retry.body).not.toHaveProperty('requestId');
+    const dbDebt = await Debt.findOne({ where: { publicId: debt.publicId } });
+    expect(await DebtPayment.count({ where: { debtId: dbDebt.id } })).toBe(1);
+
+    // Without the key the same payment is a new one, and now too high.
+    expect((await pay(debt.publicId, { amount: 100 })).status).toBe(400);
+  });
+
+  it('rejects a payment key used on another debt or by another user', async () => {
+    const { body: a } = await create();
+    const { body: b } = await create({ name: 'Otra' });
+    const requestId = randomUUID();
+    await pay(a.publicId, { requestId });
+    expect((await pay(b.publicId, { requestId })).status).toBe(400);
+
+    const stranger = await createUser();
+    const { body: c } = await create({}, stranger.auth);
+    expect((await pay(c.publicId, { requestId }, stranger.auth)).status).toBe(400);
+    expect((await pay(a.publicId, { requestId: 'nope' })).status).toBe(400);
+  });
+
+  it('handles two attempts that race with the same key', async () => {
+    const key = randomUUID();
+    const [x, y] = await Promise.all([create({ publicId: key }), create({ publicId: key })]);
+    expect([x.status, y.status].sort()).toEqual([200, 201]);
+    expect(await Debt.count({ where: { UserId: user.id } })).toBe(1);
+  });
+
+  it('records one payment when two attempts race with the same key', async () => {
+    const { body: debt } = await create();
+    const requestId = randomUUID();
+    const [x, y] = await Promise.all([
+      pay(debt.publicId, { requestId }),
+      pay(debt.publicId, { requestId }),
+    ]);
+    expect([x.status, y.status].sort()).toEqual([200, 201]);
+    expect(await DebtPayment.count({ where: { requestId } })).toBe(1);
   });
 });
