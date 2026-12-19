@@ -16,6 +16,15 @@ export const sequelize = new Sequelize(
   },
 );
 
+// Contributions left with planId = NULL by plan deletes before #121 can't be
+// seen or removed from the app. Cheap and idempotent, so it runs on every boot.
+export async function removeOrphanContributions() {
+  const [result] = await sequelize.query(
+    'DELETE FROM SavingsContributions WHERE planId IS NULL',
+  );
+  return result?.affectedRows ?? 0;
+}
+
 export const connectDB = async () => {
   try {
     await sequelize.authenticate();
@@ -190,6 +199,9 @@ export const connectDB = async () => {
       });
       console.log('Migration: added SavingsPlans.initialAmount column');
     }
+    const orphans = await removeOrphanContributions();
+    if (orphans)
+      console.log(`Migration: removed ${orphans} orphaned savings contribution(s)`);
     // Debts.linkedCategoryId (#120). The table already exists where phase 1
     // was deployed; a fresh database gets the column from sync().
     const descDebts = await qi.describeTable('Debts').catch(() => null);
