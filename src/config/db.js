@@ -423,6 +423,13 @@ export const connectDB = async () => {
       });
       console.log('Migration: added Users.isActive column');
     }
+    if (!desc.dashboardLayout) {
+      await qi.addColumn('Users', 'dashboardLayout', {
+        type: DataTypes.TEXT,
+        allowNull: true,
+      });
+      console.log('Migration: added Users.dashboardLayout column');
+    }
     if (!desc.isEmailVerified) {
       await qi.addColumn('Users', 'isEmailVerified', {
         type: DataTypes.BOOLEAN,

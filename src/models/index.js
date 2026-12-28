@@ -59,6 +59,10 @@ export const User = sequelize.define('User', {
   },
   // 'YYYY-MM' of the last summary sent, so a restart never sends it twice.
   lastMonthlySummarySentFor: { type: DataTypes.STRING(7), allowNull: true },
+  // Dashboard cards shown and their order (#126): JSON text of [{ id, visible }],
+  // read through utils/dashboardLayout.js. TEXT, not JSON: MariaDB stores JSON
+  // as LONGTEXT and the driver would hand it back unparsed. Null = default.
+  dashboardLayout: { type: DataTypes.TEXT, allowNull: true },
   // Two-step sign-in (TOTP). The secret is encrypted (utils/twoFactor.js);
   // before the user confirms a first code it is stored with enabled = false.
   twoFactorEnabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
