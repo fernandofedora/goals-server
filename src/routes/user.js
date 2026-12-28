@@ -4,6 +4,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { User, UserBlock } from '../models/index.js';
 import { shortName, uniqueUserCode } from '../utils/userCode.js';
+import { parseDashboardLayout, readDashboardLayout } from '../utils/dashboardLayout.js';
 import { isStrongPassword } from '../utils/password.js';
 import QRCode from 'qrcode';
 import { generateSecret, otpauthUrl, verifyTotp } from '../utils/totp.js';
@@ -40,10 +41,27 @@ router.get('/me', authMiddleware, async (req, res) => {
       monthlySummaryEnabled: user.monthlySummaryEnabled,
       twoFactorEnabled: user.twoFactorEnabled,
       userCode: user.userCode,
+      dashboardLayout: readDashboardLayout(user.dashboardLayout),
     });
   } catch (e) {
     res.status(500).json({ message: 'Server error' });
   }
+});
+
+// Which Dashboard cards to show and in what order (#126). Its own route and
+// limit: /profile allows 5 saves in 5 minutes, which would also block a
+// language or currency change right after rearranging the Dashboard.
+const layoutLimit = rateLimit((req) => `dashboard-layout:${req.userId}`, {
+  limit: 30,
+  windowMs: 5 * 60 * 1000,
+});
+router.put('/me/dashboard-layout', authMiddleware, layoutLimit, async (req, res) => {
+  const layout = parseDashboardLayout(req.body?.layout);
+  if (layout === undefined) return res.status(400).json({ message: 'Invalid layout' });
+  const user = await User.findByPk(req.userId);
+  if (!user) return res.status(404).json({ message: 'User not found' });
+  await user.update({ dashboardLayout: layout ? JSON.stringify(layout) : null });
+  res.json({ dashboardLayout: layout });
 });
 
 // A new user code, for when the old one was shared too widely (#119).
